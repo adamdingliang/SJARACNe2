@@ -14,7 +14,7 @@ all: $(BUILD)/apmi_cuda_bench $(BUILD)/apmi_cuda_selftest
 $(BUILD):
 	mkdir -p $@
 
-$(BUILD)/apmi_cuda.o: apmi_cuda.cu apmi_cuda.h apmi_trace.h Makefile | $(BUILD)
+$(BUILD)/apmi_cuda.o: apmi_cuda.cu apmi_cuda.h apmi_trace.h apmi_warp.cuh apmi_score.cuh Makefile | $(BUILD)
 	$(NVCC) $(NVCCFLAGS) $(CUDA_CODE) -c $< -o $@
 
 $(BUILD)/benchmark.o: benchmark.cpp apmi_cuda.h $(NATIVE)/src/apmi.h Makefile | $(BUILD)

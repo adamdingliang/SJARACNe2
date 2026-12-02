@@ -1,11 +1,13 @@
 # Standalone CUDA AP-MI benchmark
 
-This experiment scores each pair on one independent CUDA thread. Each launched
-thread owns one scratch slot in device memory and reuses it for its grid-stride
-assignments. The runner uploads a resample's CPU rank cache once and streams
-bounded tiles of pair IDs and results. It links the production CPU estimator
-from `SJARACNe/src/apmi.cpp` for comparison. The native AP-MI capture and trace
-hooks compile only into the experiment's separate binaries.
+This experiment compares one independent CUDA thread per pair with one warp
+per pair. Each worker owns one scratch slot and reuses it for its grid-stride
+assignments. In the warp mapping, lanes count quadrants and pack observations
+cooperatively, while lane zero evaluates splits and accumulates MI in CPU
+order. The runner uploads a resample's CPU rank cache once and streams bounded
+tiles of pair IDs and results. It links the production CPU estimator from
+`SJARACNe/src/apmi.cpp` for comparison. The native AP-MI capture and trace hooks
+compile only into the experiment's separate binaries.
 
 ## Build and check
 
@@ -20,8 +22,8 @@ make -C tools/apmi_cuda check
 The default CUDA target is `sm_86`. To build for another device, give the
 architecture its own build directory, for example
 `make -C tools/apmi_cuda CUDA_ARCH=89 BUILD=build/sm_89 all`.
-The kernel compiles FP64 arithmetic without fast math or contraction and emits
-native GPU code for that architecture.
+The kernels compile without fast math or contraction and emit native GPU code
+for that architecture.
 
 The self-test checks CPU and GPU partition fingerprints, statuses, peak live
 `Npar`, MI values, and edge decisions. Cases include the exact split threshold,
@@ -50,11 +52,19 @@ benchmark currently handles inference with the native noise correction
 disabled. It checks the exact retained-pair decisions from the native cutoff
 and reports bitwise score differences and absolute, relative, and ULP errors.
 
+The optional arguments after the repeat count are `thread|warp`, `fp64|fp32`,
+and `global|shared`. The default is `thread fp64 global`. The warp mapping needs
+a block size divisible by 32. It supports global scratch and dynamic shared
+scratch when the workspace fits the device's default per-block limit.
+`fp32` keeps split decisions in FP64 and changes only MI score arithmetic.
+It reports threshold decision changes as diagnostics against the CPU FP64
+reference. FP64 runs require identical retained-pair decisions.
+
 Each configuration warms both paths once, validates the output, and then
 reports measured runs and their median. CPU time is serial AP-MI scoring with
 the production workspace. GPU wall time includes host validation and device
 setup, transfers, kernel execution, and teardown. Explicit device bytes cover
-the rank, workspace, pair, and result buffers. Input capture and downstream
+the rank, global workspace, pair, and result buffers. Input capture and downstream
 network construction are outside both scores.
 
 ## First measurement
@@ -93,3 +103,54 @@ The full sweep had zero bitwise score differences, equal peak Npar (9), and
 identical retention for all 174,843 retained pairs. To reproduce, omit
 the capture cap in the command above and run the resulting capture with
 arguments `64 128 262144 1`.
+
+## Warp and precision comparison
+
+The same BRCA100 million-pair capture was used for both mappings. The table
+reports three-run median GPU wall time including setup and transfers. Launches
+that have the same number of logical workers isolate changing block size from
+changing the work pool size.
+
+| Mapping | Precision | Scratch | Blocks × threads | Workers | GPU wall (ms) |
+| --- | --- | --- | ---: | ---: | ---: |
+| Thread | FP64 | Global | 64 × 128 | 8,192 | 230.616 |
+| Thread | FP64 | Global | 32 × 256 | 8,192 | 227.106 |
+| Thread | FP64 | Global | 64 × 256 | 16,384 | 349.114 |
+| Warp | FP64 | Global | 256 × 128 | 1,024 | 137.142 |
+| Warp | FP64 | Global | 128 × 256 | 1,024 | 137.170 |
+| Warp | FP64 | Shared | 256 × 128 | 1,024 | 135.766 |
+| Warp | FP64 | Shared | 128 × 256 | 1,024 | 136.108 |
+| Warp | FP64 | Shared | 256 × 256 | 2,048 | 135.841 |
+| Thread | FP32 | Global | 64 × 128 | 8,192 | 232.080 |
+| Warp | FP32 | Shared | 256 × 128 | 1,024 | 57.977 |
+| Warp | FP32 | Shared | 128 × 256 | 1,024 | 56.998 |
+
+For this capture, doubling threads per block produced no material speedup for
+warp FP64. With the same block count, doubling the number of independent thread
+workers was slower. Warp FP64 matched CPU FP64 bit for bit across the sweep.
+FP32 kept all threshold decisions on this prefix, but changed the score in
+848,778 out of 1,000,000 pairs compared with CPU FP64. The unit tests detected
+FP32 retention changes when using cutoffs precisely at or near CPU scores.
+
+### Full resample with warp per pair
+
+The two warp modes used the same full 73,743,244-pair capture, 256 blocks,
+128 threads per block, shared scratch, and 262,144 pairs per tile. Each had
+one warm-up and one measured pass.
+
+| Warp precision | CPU score (s) | GPU kernel (s) | GPU wall (s) | GPU wall speedup | Different scores | Cutoff changes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| FP64 | 41.675 | 9.427 | 9.830 | 4.24× | 0 | 0 |
+| FP32 scores | 41.501 | 3.454 | 3.901 | 10.64× | 62,628,818 | 0 |
+
+Both kept the same 174,843 pairs at the captured cutoff and matched peak
+`Npar` (9). FP32's maximum absolute score error was 1.1673e-6. It is a
+diagnostic mode because boundary tests found threshold decision changes and
+the full resample showed that most weights differ from FP64.
+
+```sh
+for precision in fp64 fp32; do
+    "$out/apmi_cuda_bench" "$out/brca100-seed1-full.bin" 256 128 262144 1 \
+        warp "$precision" shared
+done
+```

@@ -13,6 +13,9 @@ struct Pair {
 };
 
 enum class Status : int { ok, overflow, nonfinite };
+enum class Mapping { thread, warp };
+enum class Precision { fp64, fp32 };
+enum class Scratch { global, shared };
 
 struct Result {
     double score;
@@ -35,7 +38,9 @@ struct GpuTimings {
 // Timings include one rank upload plus the transfers for every tile.
 GpuTimings scoreGpu(const std::vector<int>& ranks, int n, int limit,
                     const std::vector<Pair>& pairs, int blocks, int threads,
-                    std::size_t tile_pairs, bool trace, std::vector<Result>& out);
+                    std::size_t tile_pairs, bool trace, std::vector<Result>& out,
+                    Mapping mapping = Mapping::thread, Precision precision = Precision::fp64,
+                    Scratch scratch = Scratch::global);
 
 } // namespace apmi_cuda
 

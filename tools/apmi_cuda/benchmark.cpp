@@ -14,11 +14,15 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace {
+using apmi_cuda::Mapping;
 using apmi_cuda::Pair;
+using apmi_cuda::Precision;
 using apmi_cuda::Result;
+using apmi_cuda::Scratch;
 using apmi_cuda::Status;
 using Clock = std::chrono::steady_clock;
 
@@ -124,19 +128,27 @@ double scoreCpu(const Capture& capture, AdaptivePartitionWorkspace& workspace,
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
 }
 
-std::uint64_t orderedBits(double score)
+template <typename Real>
+std::uint64_t orderedBits(Real score)
 {
-    std::uint64_t bits;
+    using Bits = std::conditional_t<sizeof(Real) == 4, std::uint32_t, std::uint64_t>;
+    Bits bits;
     std::memcpy(&bits, &score, sizeof bits);
-    constexpr auto sign = std::uint64_t{1} << 63;
+    constexpr auto sign = Bits{1} << (std::numeric_limits<Bits>::digits - 1);
     return (bits & sign) ? ~bits : bits | sign;
 }
 
-void validate(const Capture& capture, const std::vector<Result>& cpu,
-              const std::vector<Result>& gpu, bool report)
+struct CutoffCounts {
+    std::size_t falseRetained = 0;
+    std::size_t falseDropped = 0;
+};
+
+CutoffCounts validate(const Capture& capture, const std::vector<Result>& cpu,
+                      const std::vector<Result>& gpu, Precision precision, bool report)
 {
     std::size_t retained = 0;
     std::size_t bitMismatches = 0;
+    CutoffCounts differences;
     std::uint64_t maxUlps = 0;
     double maxAbs = 0;
     double maxRelative = 0;
@@ -152,16 +164,22 @@ void validate(const Capture& capture, const std::vector<Result>& cpu,
         if (a.status != Status::ok || !std::isfinite(b.score))
             fail("capture includes a failed AP-MI calculation");
         const double absError = std::abs(a.score - b.score);
-        if (absError > 1e-12 + 1e-12 * std::abs(a.score))
+        if (precision == Precision::fp64 && absError > 1e-12 * (1.0 + std::abs(a.score)))
             fail("CPU/GPU score exceeds the benchmark tolerance");
         const bool cpuKeep = a.score >= capture.cutoff && a.score != 0.0;
         const bool gpuKeep = b.score >= capture.cutoff && b.score != 0.0;
-        if (cpuKeep != gpuKeep)
+        if (precision == Precision::fp64 && cpuKeep != gpuKeep)
             fail("CPU/GPU retained-edge decision differs");
+        differences.falseRetained += gpuKeep && !cpuKeep;
+        differences.falseDropped += cpuKeep && !gpuKeep;
+        if (!report)
+            continue;
         retained += cpuKeep;
-        const auto aBits = orderedBits(a.score);
-        const auto bBits = orderedBits(b.score);
-        bitMismatches += aBits != bBits;
+        bitMismatches += orderedBits(a.score) != orderedBits(b.score);
+        const auto aBits = precision == Precision::fp32
+            ? orderedBits(static_cast<float>(a.score)) : orderedBits(a.score);
+        const auto bBits = precision == Precision::fp32
+            ? orderedBits(static_cast<float>(b.score)) : orderedBits(b.score);
         maxUlps = std::max(maxUlps, aBits >= bBits ? aBits - bBits : bBits - aBits);
         maxAbs = std::max(maxAbs, absError);
         if (std::abs(a.score) >= 1e-12)
@@ -169,12 +187,18 @@ void validate(const Capture& capture, const std::vector<Result>& cpu,
         maxPeak = std::max(maxPeak, a.peak);
     }
     if (report)
-        std::cout << "retained_cpu_gpu=" << retained
+        std::cout << "retained_cpu=" << retained
+                  << " retained_gpu=" << retained - differences.falseDropped + differences.falseRetained
+                  << " cutoff_changes=" << differences.falseRetained + differences.falseDropped
+                  << " false_retained=" << differences.falseRetained
+                  << " false_dropped=" << differences.falseDropped
                   << " peak_npar=" << maxPeak
                   << " unequal_score_bits=" << bitMismatches
                   << " max_abs_error=" << maxAbs
                   << " max_rel_error_abs_cpu_ge_1e-12=" << maxRelative
-                  << " max_ulp_distance=" << maxUlps << '\n';
+                  << " max_ulp_distance=" << maxUlps
+                  << " ulp_precision=" << (precision == Precision::fp32 ? "fp32" : "fp64") << '\n';
+    return differences;
 }
 
 std::uint64_t positive(const char* arg, std::uint64_t max)
@@ -195,14 +219,18 @@ double median(std::vector<double> samples)
     return samples.size() % 2 ? samples[i] : (samples[i - 1] + samples[i]) / 2;
 }
 
-void run(const Capture& capture, int blocks, int threads, std::size_t tile, int repeats)
+void run(const Capture& capture, int blocks, int threads, std::size_t tile, int repeats,
+         Mapping mapping, Precision precision, Scratch scratch)
 {
     const auto pairs = capture.pairs.size();
     std::cout << std::setprecision(17) << "observations=" << capture.n
               << " rank_rows=" << capture.rows << " pairs=" << pairs
               << " npar_limit=" << capture.limit << " cutoff=" << capture.cutoff
               << " blocks=" << blocks << " threads=" << threads
-              << " tile_pairs=" << tile << " repeats=" << repeats << '\n';
+              << " tile_pairs=" << tile << " repeats=" << repeats
+              << " mapping=" << (mapping == Mapping::warp ? "warp" : "thread")
+              << " precision=" << (precision == Precision::fp32 ? "fp32" : "fp64")
+              << " scratch=" << (scratch == Scratch::shared ? "shared" : "global") << '\n';
 
     AdaptivePartitionWorkspace workspace;
     workspace.initialize(capture.n, capture.limit);
@@ -210,16 +238,20 @@ void run(const Capture& capture, int blocks, int threads, std::size_t tile, int 
     // One untimed warm-up on each backend. Validation runs outside timed regions.
     scoreCpu(capture, workspace, cpu);
     apmi_cuda::scoreGpu(capture.ranks, capture.n, capture.limit, capture.pairs,
-                       blocks, threads, tile, false, gpu);
-    validate(capture, cpu, gpu, true);
+                       blocks, threads, tile, false, gpu, mapping, precision, scratch);
+    const auto warmCutoffCounts = validate(capture, cpu, gpu, precision, true);
 
     std::vector<double> cpuTimes, setups, uploads, kernels, downloads, walls;
     std::size_t deviceBytes = 0;
     for (int i = 0; i < repeats; ++i) {
         cpuTimes.push_back(scoreCpu(capture, workspace, cpu));
         const auto timing = apmi_cuda::scoreGpu(capture.ranks, capture.n, capture.limit,
-                                               capture.pairs, blocks, threads, tile, false, gpu);
-        validate(capture, cpu, gpu, false);
+                                               capture.pairs, blocks, threads, tile, false,
+                                               gpu, mapping, precision, scratch);
+        const auto counts = validate(capture, cpu, gpu, precision, false);
+        if (counts.falseRetained != warmCutoffCounts.falseRetained ||
+            counts.falseDropped != warmCutoffCounts.falseDropped)
+            throw std::runtime_error("Cutoff mismatch counts changed between runs.");
         setups.push_back(timing.setup_ms);
         uploads.push_back(timing.h2d_ms);
         kernels.push_back(timing.kernel_ms);
@@ -253,8 +285,9 @@ void run(const Capture& capture, int blocks, int threads, std::size_t tile, int 
 
 int main(int argc, char** argv)
 {
-    if (argc < 4 || argc > 6) {
-        std::cerr << "usage: apmi_cuda_bench CAPTURE BLOCKS THREADS [TILE_PAIRS=262144] [REPEATS=3]\n";
+    if (argc < 4 || argc > 9) {
+        std::cerr << "usage: apmi_cuda_bench CAPTURE BLOCKS THREADS [TILE_PAIRS=262144] [REPEATS=3]"
+                     " [thread|warp] [fp64|fp32] [global|shared]\n";
         return 2;
     }
     try {
@@ -264,8 +297,18 @@ int main(int argc, char** argv)
         const auto tile = argc >= 5 ? positive(argv[4], std::numeric_limits<std::size_t>::max())
                                     : 262144;
         const auto repeats = argc >= 6 ? static_cast<int>(positive(argv[5], 1000)) : 3;
+        const std::string mapping = argc >= 7 ? argv[6] : "thread";
+        const std::string precision = argc >= 8 ? argv[7] : "fp64";
+        const std::string scratch = argc >= 9 ? argv[8] : "global";
+        if ((mapping != "thread" && mapping != "warp") ||
+            (precision != "fp64" && precision != "fp32") ||
+            (scratch != "global" && scratch != "shared"))
+            throw std::runtime_error("Expected thread|warp, fp64|fp32, and global|shared.");
         const auto capture = loadCapture(argv[1]);
-        run(capture, blocks, threads, static_cast<std::size_t>(tile), repeats);
+        run(capture, blocks, threads, static_cast<std::size_t>(tile), repeats,
+            mapping == "warp" ? Mapping::warp : Mapping::thread,
+            precision == "fp32" ? Precision::fp32 : Precision::fp64,
+            scratch == "shared" ? Scratch::shared : Scratch::global);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "AP-MI benchmark: " << error.what() << '\n';

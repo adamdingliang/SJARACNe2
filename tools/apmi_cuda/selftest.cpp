@@ -15,15 +15,29 @@
 
 namespace
 {
+using apmi_cuda::Mapping;
 using apmi_cuda::Pair;
+using apmi_cuda::Precision;
 using apmi_cuda::Result;
+using apmi_cuda::Scratch;
 using apmi_cuda::Status;
+
+struct TestConfig
+{
+   const char* name;
+   Mapping mapping;
+   Precision precision;
+   Scratch scratch;
+   int threads;
+   std::size_t tilePairs;
+};
 
 struct TestStats
 {
    std::size_t compared = 0;
    std::size_t overflows = 0;
    std::size_t cutoffChecks = 0;
+   std::size_t fixedCutoffDifferences = 0;
    std::size_t nearCutoffDifferences = 0;
    double maxAbsError = 0.0;
 };
@@ -33,10 +47,12 @@ bool retained(double score, double cutoff)
    return score >= cutoff && score != 0.0;
 }
 
-void requirePair(bool condition, const char* problem, int n, int limit, std::size_t index)
+void requirePair(bool condition, const char* problem, const TestConfig& config,
+                 int n, int limit, std::size_t index)
 {
    if (!condition)
-      throw std::runtime_error(std::string(problem) + " (n=" + std::to_string(n) +
+      throw std::runtime_error(std::string(config.name) + ": " + problem +
+                               " (n=" + std::to_string(n) +
                                ", Npar=" + std::to_string(limit) +
                                ", pair " + std::to_string(index) + ")");
 }
@@ -64,12 +80,13 @@ Result cpuScore(const std::vector<int>& ranks, int n, int limit, const Pair& pai
 }
 
 void checkPairs(const std::vector<int>& ranks, int n, int limit,
-                const std::vector<Pair>& pairs, TestStats& stats)
+                const std::vector<Pair>& pairs, const TestConfig& config, TestStats& stats)
 {
    std::vector<Result> gpu;
    // The odd tile length and tiny grid force both within-launch and cross-tile
    // workspace reuse, including a short final tile.
-   apmi_cuda::scoreGpu(ranks, n, limit, pairs, 1, 3, 7, true, gpu);
+   apmi_cuda::scoreGpu(ranks, n, limit, pairs, 1, config.threads, config.tilePairs,
+                      true, gpu, config.mapping, config.precision, config.scratch);
    if (gpu.size() != pairs.size())
       throw std::runtime_error("GPU result count differs from the pair count");
 
@@ -78,9 +95,12 @@ void checkPairs(const std::vector<int>& ranks, int n, int limit,
    for (std::size_t i = 0; i < pairs.size(); ++i)
    {
       const Result cpu = cpuScore(ranks, n, limit, pairs[i], workspace);
-      requirePair(cpu.status == gpu[i].status, "Status mismatch", n, limit, i);
-      requirePair(cpu.peak == gpu[i].peak, "Peak Npar mismatch", n, limit, i);
-      requirePair(cpu.trace == gpu[i].trace, "Partition trace mismatch", n, limit, i);
+      const auto require = [&](bool condition, const char* what) {
+         requirePair(condition, what, config, n, limit, i);
+      };
+      require(cpu.status == gpu[i].status, "Status mismatch");
+      require(cpu.peak == gpu[i].peak, "Peak Npar mismatch");
+      require(cpu.trace == gpu[i].trace, "Partition trace mismatch");
 
       ++stats.compared;
       if (cpu.status == Status::overflow)
@@ -88,22 +108,25 @@ void checkPairs(const std::vector<int>& ranks, int n, int limit,
          ++stats.overflows;
          continue;
       }
-      requirePair(cpu.status == Status::ok, "Unexpected invalid score", n, limit, i);
+      require(cpu.status == Status::ok && std::isfinite(gpu[i].score), "Unexpected invalid score");
+      const bool fp32 = config.precision == Precision::fp32;
       const double absError = std::abs(cpu.score - gpu[i].score);
-      requirePair(absError <= 1e-12 * (1.0 + std::abs(cpu.score)),
-                  "FP64 score outside error bound", n, limit, i);
+      // This looser guard detects implementation errors in the FP32 fixture;
+      // individual edge decisions still require comparison to the FP64 reference.
+      const double tolerance = fp32 ? 2e-4 : 1e-12;
+      require(absError <= tolerance * (1.0 + std::abs(cpu.score)), "Score outside fixture error bound");
       stats.maxAbsError = std::max(stats.maxAbsError, absError);
 
       for (double cutoff : {0.01, 0.05, 0.1, 0.2, 0.5})
       {
-         requirePair(retained(cpu.score, cutoff) == retained(gpu[i].score, cutoff),
-                     "Fixed cutoff decision mismatch", n, limit, i);
+         const bool changed = retained(cpu.score, cutoff) != retained(gpu[i].score, cutoff);
+         require(fp32 || !changed, "FP64 fixed cutoff decision mismatch");
+         stats.fixedCutoffDifferences += changed;
          ++stats.cutoffChecks;
       }
 
-      // CPU and CUDA log implementations can round differently. Keep an
-      // explicit count of decisions that change at a deliberately exact or
-      // adjacent cutoff even when the FP64 score itself passes tolerance.
+      // Log and accumulation rounding can change decisions at deliberately
+      // exact or adjacent cutoffs even when the score passes tolerance.
       for (double cutoff : {std::nextafter(cpu.score, -std::numeric_limits<double>::infinity()),
                             cpu.score,
                             std::nextafter(cpu.score, std::numeric_limits<double>::infinity())})
@@ -171,34 +194,52 @@ int main()
 {
    try
    {
-      TestStats stats;
       const std::vector<Pair> reusePairs{
          {0, 0}, {0, 1}, {0, 2}, {0, 2}, {0, 3}, {0, 4}, {0, 0}, {3, 2},
          {1, 3}, {0, 2}, {0, 4}, {0, 0}, {0, 3}, {0, 0}, {3, 1}, {0, 2},
          {1, 4}, {0, 0}, {2, 1}, {0, 2}, {0, 4}, {0, 1}, {0, 0}
       };
-      for (int n : {1, 2, 3, 31, 32, 33, 80, 127, 1000})
-         checkPairs(rankFixtures(n), n, 40, reusePairs, stats);
-
-      checkPairs(exactSplitBoundaryRanks(), 120, 40, {{0, 1}, {1, 0}}, stats);
-
       // n=6/Npar=1: identity pushes two children and overflows, while the
       // mixed pair has only immediate leaves. Positions 0 and 3 share a worker.
       const std::vector<int> overflowRanks{1, 2, 3, 4, 5, 6, 1, 4, 5, 2, 3, 6};
       const std::vector<Pair> overflowPairs{{0, 0}, {0, 1}, {0, 1}, {0, 1},
                                             {0, 0}, {0, 1}, {0, 1}, {0, 1}};
-      checkPairs(overflowRanks, 6, 1, overflowPairs, stats);
-      if (stats.overflows != 2)
-         throw std::runtime_error("The overflow fixture did not produce two failures");
+      const TestConfig configs[]{
+         {"thread fp64 global", Mapping::thread, Precision::fp64, Scratch::global, 3, 7},
+         {"thread fp32 global", Mapping::thread, Precision::fp32, Scratch::global, 3, 7},
+         {"warp fp64 global", Mapping::warp, Precision::fp64, Scratch::global, 96, 7},
+         {"warp fp32 global", Mapping::warp, Precision::fp32, Scratch::global, 96, 7},
+         {"warp fp64 shared", Mapping::warp, Precision::fp64, Scratch::shared, 96, 7},
+         {"warp fp32 shared", Mapping::warp, Precision::fp32, Scratch::shared, 96, 7},
+      };
+      for (const auto& config : configs)
+      {
+         TestStats stats;
+         for (int n : {1, 2, 3, 31, 32, 33, 80, 127, 1000})
+            checkPairs(rankFixtures(n), n, 40, reusePairs, config, stats);
+         checkPairs(exactSplitBoundaryRanks(), 120, 40, {{0, 1}, {1, 0}}, config, stats);
+         checkPairs(overflowRanks, 6, 1, overflowPairs, config, stats);
+         if (stats.overflows != 2)
+            throw std::runtime_error(std::string(config.name) + ": expected two overflows");
+         std::cout << config.name << ": " << stats.compared
+                   << " matching partition fingerprints, statuses, and peaks; "
+                   << stats.overflows << " expected overflows; "
+                   << stats.fixedCutoffDifferences << '/' << stats.cutoffChecks
+                   << " fixed cutoff differences; " << stats.nearCutoffDifferences
+                   << " differences at CPU score or adjacent cutoffs; max absolute MI error "
+                   << std::scientific << std::setprecision(3) << stats.maxAbsError << '\n';
+      }
 
-      std::cout << "AP-MI CUDA self-test passed: " << stats.compared
-                << " matching partition fingerprints, statuses, and peaks; "
-                << stats.overflows << " expected overflows; "
-                << stats.cutoffChecks << " fixed cutoff decisions\n"
-                << "Max absolute MI error: " << std::scientific << std::setprecision(3)
-                << stats.maxAbsError << "\n"
-                << "Numerical cutoff differences at CPU score or adjacent values: "
-                << stats.nearCutoffDifferences << "\n";
+      for (int threads : {128, 256})
+      {
+         const TestConfig config{"warp fp64 shared geometry", Mapping::warp, Precision::fp64,
+                                 Scratch::shared, threads, 17};
+         TestStats stats;
+         checkPairs(rankFixtures(80), 80, 40, reusePairs, config, stats);
+         std::cout << config.name << " with " << threads << " threads: " << stats.compared
+                   << " matching partition fingerprints, statuses, and peaks\n";
+      }
+      std::cout << "AP-MI CUDA self-test passed\n";
       return 0;
    }
    catch (const std::exception& error)

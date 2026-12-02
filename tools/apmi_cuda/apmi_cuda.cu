@@ -1,5 +1,7 @@
 #include "apmi_cuda.h"
+#include "apmi_score.cuh"
 #include "apmi_trace.h"
+#include "apmi_warp.cuh"
 
 #include <cuda_runtime.h>
 
@@ -9,6 +11,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 
 namespace apmi_cuda {
@@ -17,7 +20,7 @@ namespace {
 // This is the production CPU partition loop with vector storage replaced by
 // views into one private scratch slot. Preserve its stable packing and the
 // order in which the LIFO stack and leaf MI contributions are visited.
-template <bool Trace>
+template <bool Trace, typename Real>
 __device__ Result scorePair(const int* x, const int* y, int n, int limit, int* scratch)
 {
     int* poc = scratch;
@@ -41,7 +44,7 @@ __device__ Result scorePair(const int* x, const int* y, int n, int limit, int* s
     int pending = 1;
     int peak = 1;
     bool root = true;
-    double total = 0.0;
+    Real total = 0;
     std::uint64_t digest = Trace ? kTraceSeed : 0;
 
     while (pending > 0) {
@@ -128,24 +131,22 @@ __device__ Result scorePair(const int* x, const int* y, int n, int limit, int* s
                         marg[slot + edge * limit] = children[q + 4 * edge];
                     first = last + 1;
                 } else if (counts[q] > 0) {
-                    const double nx = children[q + 8] - children[q] + 1;
-                    const double ny = children[q + 12] - children[q + 4] + 1;
-                    total += counts[q] * log(counts[q] / (nx * ny));
+                    const int nx = children[q + 8] - children[q] + 1;
+                    const int ny = children[q + 12] - children[q + 4] + 1;
+                    total += leafContribution<Real>(counts[q], nx, ny);
                 }
             }
         } else {
-            const double nx = xmax - xmin + 1;
-            const double ny = ymax - ymin + 1;
-            total += size * log(size / (nx * ny));
+            total += leafContribution<Real>(size, xmax - xmin + 1, ymax - ymin + 1);
             --pending;
         }
     }
 
-    const double score = total / n + log(static_cast<double>(n));
+    const double score = finishScore<Real>(total, n);
     return {score, peak, isfinite(score) ? Status::ok : Status::nonfinite, digest};
 }
 
-template <bool Trace>
+template <bool Trace, typename Real>
 __global__ void scoreTile(const int* ranks, int n, int limit, const Pair* pairs,
                           std::size_t pair_count, unsigned char* workspace,
                           std::size_t workspace_stride, Result* out)
@@ -159,7 +160,7 @@ __global__ void scoreTile(const int* ranks, int n, int limit, const Pair* pairs,
         const auto pair = pairs[i];
         const auto* x = ranks + static_cast<std::size_t>(pair.x) * n;
         const auto* y = ranks + static_cast<std::size_t>(pair.y) * n;
-        out[i] = scorePair<Trace>(x, y, n, limit, scratch);
+        out[i] = scorePair<Trace, Real>(x, y, n, limit, scratch);
     }
 }
 
@@ -188,7 +189,8 @@ class DeviceBuffer {
 public:
     explicit DeviceBuffer(std::size_t bytes)
     {
-        checkCuda(cudaMalloc(reinterpret_cast<void**>(&pointer), bytes), "cudaMalloc");
+        if (bytes)
+            checkCuda(cudaMalloc(reinterpret_cast<void**>(&pointer), bytes), "cudaMalloc");
     }
 
     DeviceBuffer(const DeviceBuffer&) = delete;
@@ -197,7 +199,11 @@ public:
     // Exception-path cleanup cannot propagate a second error.
     ~DeviceBuffer() { if (pointer) cudaFree(pointer); }
     T* get() const { return pointer; }
-    void close() { checkCuda(cudaFree(std::exchange(pointer, nullptr)), "cudaFree"); }
+    void close()
+    {
+        if (pointer)
+            checkCuda(cudaFree(std::exchange(pointer, nullptr)), "cudaFree");
+    }
 
 private:
     T* pointer = nullptr;
@@ -257,16 +263,37 @@ void validateInputs(const std::vector<int>& ranks, int n, int limit, const std::
     }
 }
 
+template <typename Real, bool Trace>
+void launchTile(Mapping mapping, int blocks, int threads, std::size_t shared_bytes,
+                const int* ranks, int n, int limit, const Pair* pairs, std::size_t count,
+                unsigned char* workspace, std::size_t stride, Result* out)
+{
+    if (mapping == Mapping::warp)
+        scoreWarpTile<Trace, Real><<<blocks, threads, shared_bytes>>>(
+            ranks, n, limit, pairs, count, workspace, stride, out);
+    else
+        scoreTile<Trace, Real><<<blocks, threads>>>(
+            ranks, n, limit, pairs, count, workspace, stride, out);
+    checkCuda(cudaGetLastError(), "launch CUDA AP-MI kernel");
+}
+
 } // namespace
 
 GpuTimings scoreGpu(const std::vector<int>& ranks, int n, int limit,
                     const std::vector<Pair>& pairs, int blocks, int threads,
-                    std::size_t tile_pairs, bool trace, std::vector<Result>& out)
+                    std::size_t tile_pairs, bool trace, std::vector<Result>& out,
+                    Mapping mapping, Precision precision, Scratch scratch)
 {
     using Clock = std::chrono::steady_clock;
     using Milliseconds = std::chrono::duration<double, std::milli>;
     const auto start_wall = Clock::now();
     validateInputs(ranks, n, limit, pairs, blocks, threads, tile_pairs);
+    const bool warp_mapping = mapping == Mapping::warp;
+    const bool shared_scratch = scratch == Scratch::shared;
+    if (warp_mapping && threads % 32 != 0)
+        throw std::invalid_argument("warp-per-pair requires a block size that is a multiple of 32");
+    if (shared_scratch && !warp_mapping)
+        throw std::invalid_argument("shared scratch is available only for warp-per-pair");
     out.resize(pairs.size());
     if (pairs.empty())
         return {};
@@ -284,8 +311,12 @@ GpuTimings scoreGpu(const std::vector<int>& ranks, int n, int limit,
     const auto scratch_bytes = checkedAdd(checkedMultiply(scratch_ints, sizeof(int)), n);
     const auto stride = checkedAdd(scratch_bytes, alignof(int) - 1) /
                         alignof(int) * alignof(int);
-    const auto worker_count = checkedMultiply(blocks, threads);
-    const auto workspace_bytes = checkedMultiply(worker_count, stride);
+    const int workers_per_block = warp_mapping ? threads / 32 : threads;
+    const auto worker_count = checkedMultiply(blocks, workers_per_block);
+    const auto shared_bytes = shared_scratch ? checkedMultiply(workers_per_block, stride) : 0;
+    if (shared_bytes > properties.sharedMemPerBlock)
+        throw std::invalid_argument("warp shared scratch exceeds the default per-block limit; use global scratch or fewer threads");
+    const auto workspace_bytes = shared_scratch ? 0 : checkedMultiply(worker_count, stride);
     const auto rank_bytes = checkedMultiply(ranks.size(), sizeof(int));
     const auto capacity = std::min(tile_pairs, pairs.size());
     const auto pair_bytes = checkedMultiply(capacity, sizeof(Pair));
@@ -313,13 +344,21 @@ GpuTimings scoreGpu(const std::vector<int>& ranks, int n, int limit,
                                       cudaMemcpyHostToDevice), "upload CUDA AP-MI pair tile");
         });
         timing.kernel_ms += timeCuda(start, end, [&] {
-            if (trace)
-                scoreTile<true><<<blocks, threads>>>(device_ranks.get(), n, limit, device_pairs.get(),
-                                                      count, workspace.get(), stride, device_results.get());
-            else
-                scoreTile<false><<<blocks, threads>>>(device_ranks.get(), n, limit, device_pairs.get(),
-                                                       count, workspace.get(), stride, device_results.get());
-            checkCuda(cudaGetLastError(), "launch CUDA AP-MI kernel");
+            const auto launch = [&](auto real, auto tracing) {
+                launchTile<decltype(real), decltype(tracing)::value>(
+                    mapping, blocks, threads, shared_bytes, device_ranks.get(), n, limit,
+                    device_pairs.get(), count, workspace.get(), stride, device_results.get());
+            };
+            if (precision == Precision::fp32) {
+                if (trace)
+                    launch(float{}, std::true_type{});
+                else
+                    launch(float{}, std::false_type{});
+            } else if (trace) {
+                launch(double{}, std::true_type{});
+            } else {
+                launch(double{}, std::false_type{});
+            }
         });
         timing.d2h_ms += timeCuda(start, end, [&] {
             checkCuda(cudaMemcpyAsync(out.data() + offset, device_results.get(), count * sizeof(Result),
