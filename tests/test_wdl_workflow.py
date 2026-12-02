@@ -461,6 +461,77 @@ class TestWdlTaskBoundaries(unittest.TestCase):
                     WDL.infer(request)
             self.assertNotIn("adjacency_sha256", WDL.read_json("run_provenance.json"))
 
+    def test_cuda_batch_submits_one_command_and_publishes_ordered_seed_receipts(self):
+        for first_seed, count in ((998, 3), (1000, 1)):
+            with self.subTest(count=count), work_directory() as root:
+                _, fingerprint = self.prepare(root, {"bootstrap_num": 1000}, mi_backend="cuda")
+                request = {"settings": str(root / "parameters.json"), "first_seed": first_seed,
+                           "seed_count": count, "exp_file": str(root / "expression.exp"),
+                           "probe_file": str(root / "hubs.txt")}
+                executable = WDL.PACKAGE / "bin/sjaracne-cuda.exe"
+                seeds = list(range(first_seed, first_seed + count))
+
+                def native(command, stdout, stderr, check):
+                    self.assertEqual(command[command.index("-S") + 1], str(first_seed))
+                    self.assertEqual(command[command.index("-o") + 1], WDL.adjacency_name(first_seed))
+                    if count > 1:
+                        self.assertEqual(command[-2:], ["--cuda-seed-count", str(count)])
+                    else:
+                        self.assertNotIn("--cuda-seed-count", command)
+                    for seed in seeds:
+                        if count > 1:
+                            stdout.write(f"[BATCH] seed={seed}\n")
+                        stdout.write(WDL.CUDA_DEVICE_PREFIX + "NVIDIA test GPU\n")
+                        stdout.write(f"seed log {seed}\n")
+                        Path(WDL.adjacency_name(seed)).write_text(str(seed), encoding="ascii")
+                    stderr.write("batch diagnostic\n")
+                    return SimpleNamespace(returncode=0)
+
+                with mock.patch.object(WDL, "runtime_fingerprint", return_value=fingerprint), \
+                        mock.patch.object(WDL, "cuda_executable", return_value=executable), \
+                        mock.patch.object(WDL.subprocess, "run", side_effect=native) as launch:
+                    WDL.infer_batch(request)
+                    launch.assert_called_once()
+                outputs = Path("adjacencies.txt").read_text(encoding="utf-8").splitlines()
+                receipts = Path("run_provenance.txt").read_text(encoding="utf-8").splitlines()
+                stdout_paths = Path("native_stdout.txt").read_text(encoding="utf-8").splitlines()
+                stderr_paths = Path("native_stderr.txt").read_text(encoding="utf-8").splitlines()
+                self.assertEqual(outputs, [WDL.adjacency_name(seed) for seed in seeds])
+                self.assertEqual(len(receipts), count)
+                for seed, output, receipt, stdout_path, stderr_path in zip(
+                        seeds, outputs, receipts, stdout_paths, stderr_paths, strict=True):
+                    record = WDL.read_json(receipt)
+                    self.assertEqual(record["seed"], seed)
+                    self.assertEqual(record["argv"], launch.call_args.args[0])
+                    self.assertEqual(record["adjacency_sha256"], WDL.sha256(output))
+                    self.assertEqual(record["cuda_batch"], {"first_seed": first_seed, "seed_count": count})
+                    self.assertEqual(record["cuda_device"], "NVIDIA test GPU")
+                    self.assertIn(f"seed log {seed}\n", Path(stdout_path).read_text(encoding="utf-8"))
+                    self.assertEqual(Path(stderr_path).read_text(encoding="utf-8"), "batch diagnostic\n")
+
+    def test_failed_cuda_batch_never_publishes_success_receipts(self):
+        with work_directory() as root:
+            _, fingerprint = self.prepare(root, mi_backend="cuda")
+            request = {"settings": str(root / "parameters.json"), "first_seed": 1,
+                       "seed_count": 2, "exp_file": str(root / "expression.exp"),
+                       "probe_file": str(root / "hubs.txt")}
+
+            def native(command, stdout, stderr, check):
+                stdout.write("[BATCH] seed=1\n" + WDL.CUDA_DEVICE_PREFIX + "NVIDIA test GPU\n")
+                Path(WDL.adjacency_name(1)).write_bytes(b"partial batch output")
+                stderr.write("seed 2 failed\n")
+                return SimpleNamespace(returncode=7)
+
+            with mock.patch.object(WDL, "runtime_fingerprint", return_value=fingerprint), \
+                    mock.patch.object(WDL, "cuda_executable", return_value=WDL.PACKAGE / "bin/sjaracne-cuda.exe"), \
+                    mock.patch.object(WDL.subprocess, "run", side_effect=native), \
+                    mock.patch.object(WDL.sys, "stderr"):
+                with self.assertRaisesRegex(RuntimeError, "Native CUDA batch failed"):
+                    WDL.infer_batch(request)
+            self.assertEqual(Path("native.batch.stderr.txt").read_text(encoding="utf-8"), "seed 2 failed\n")
+            self.assertEqual(list(root.glob("run_*_provenance.json")), [])
+            self.assertFalse(Path("adjacencies.txt").exists())
+
     def consensus_fixture(self, root, legacy=False):
         options = {"bootstrap_num": 2, "consensus_order": "dpi-first", **({"p_value_consensus": 0.01} if legacy else {"min_recurrence": 1})}
         _, fingerprint = self.prepare(root, options)

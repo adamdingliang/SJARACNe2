@@ -10,12 +10,14 @@
 #include <cstdint>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <unordered_map>
 #include "param.h"
 
 typedef std::map<int, int> Transfac;
 
 class Microarray_Set;
+namespace apmi_cuda { class CudaResampleScorer; }
 
 //------------------------------------------------------------------------------------
 // Sparse adjacency rows store outgoing edges for each reconstructed source.
@@ -234,7 +236,8 @@ private:
 public:
    void createEdgeMatrix(int maNum, Matrix& matrix, double threshold, int controlId,
                          double noise2, int nparLimit, const std::vector<int>& ids,
-                         const std::vector<int> *arrays, bool useCuda = false) const;
+                         const std::vector<int> *arrays, bool useCuda = false,
+                         std::unique_ptr<apmi_cuda::CudaResampleScorer> *cudaCache = NULL) const;
 };
 
 #endif

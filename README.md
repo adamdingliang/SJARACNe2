@@ -237,7 +237,11 @@ CPU is the default MI backend. CUDA uses eight lanes per pair, FP32 MI
 scoring and FP64 partition decisions. It uses the same seeded sampling,
 rank construction and MI cutoff as CPU. Small score differences can change
 cutoff or DPI decisions. The CUDA workflow supports the current
-consensus-first profile and runs one resample at a time on the selected GPU.
+consensus-first profile. Local WDL/Sprocket groups 10 seeds into each CUDA
+task by default. Each task processes its seeds sequentially in one native
+process and writes a separate adjacency and provenance record for each seed.
+Use `--cuda-seeds-per-task 1` for one process per seed or supply a different
+batch size. The CLI schedules one CUDA task at a time on the selected GPU.
 Consensus, DPI and QC run on the CPU. A CUDA request fails if the executable
 or device is unavailable.
 

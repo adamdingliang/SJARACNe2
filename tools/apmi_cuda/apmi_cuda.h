@@ -29,8 +29,9 @@ struct Result {
 // Verifies that the active CUDA device can load the production scorer.
 std::string cudaDeviceDescription();
 
-// One instance per resample. Rank rows and scratch stay on the device while
-// the caller submits bounded tiles of pair IDs in adjacency order.
+// Rank rows and scratch stay on the device while the caller submits bounded
+// tiles of pair IDs in adjacency order. Later resamples can upload rank rows of
+// the original shape and reuse the same allocations.
 class CudaResampleScorer {
 public:
     static constexpr std::size_t tilePairs = 262144;
@@ -38,6 +39,7 @@ public:
     CudaResampleScorer(const std::vector<int>& ranks, int n, int limit);
     ~CudaResampleScorer();
 
+    void uploadRanks(const std::vector<int>& ranks);
     void score(const std::vector<Pair>& pairs, std::vector<Result>& out);
 
 private:

@@ -330,8 +330,15 @@ public:
           workspace(checkedMultiply(resampleBlocks * (resampleThreads / resampleLanes), stride)),
           devicePairs(tilePairs * sizeof(Pair)), deviceResults(tilePairs * sizeof(Result))
     {
-        checkCuda(cudaMemcpy(deviceRanks.get(), ranks.data(), rankBytes, cudaMemcpyHostToDevice),
-                  "upload CUDA AP-MI ranks");
+        copyRanksToDevice(ranks);
+    }
+
+    void uploadRanks(const std::vector<int>& ranks)
+    {
+        if (ranks.size() != rankBytes / sizeof(int))
+            throw std::invalid_argument("CUDA AP-MI resample ranks must have the original shape");
+        validateRanks(ranks, n, limit);
+        copyRanksToDevice(ranks);
     }
 
     void score(const std::vector<Pair>& pairs, std::vector<Result>& out)
@@ -353,6 +360,12 @@ public:
     }
 
 private:
+    void copyRanksToDevice(const std::vector<int>& ranks)
+    {
+        checkCuda(cudaMemcpy(deviceRanks.get(), ranks.data(), rankBytes, cudaMemcpyHostToDevice),
+                  "upload CUDA AP-MI ranks");
+    }
+
     const int n;
     const int limit;
     const std::size_t rows;
@@ -370,6 +383,11 @@ CudaResampleScorer::CudaResampleScorer(const std::vector<int>& ranks, int n, int
 }
 
 CudaResampleScorer::~CudaResampleScorer() = default;
+
+void CudaResampleScorer::uploadRanks(const std::vector<int>& ranks)
+{
+    state->uploadRanks(ranks);
+}
 
 void CudaResampleScorer::score(const std::vector<Pair>& pairs, std::vector<Result>& out)
 {

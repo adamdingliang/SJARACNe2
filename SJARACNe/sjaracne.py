@@ -246,7 +246,9 @@ def build_parser():
     common.add_argument("--network-type", type=str.upper, choices=("TF", "SIG"), help="Required for current profile")
     common.add_argument("--engine", choices=("sprocket", "cwl"), help="Local default sprocket; cwl retains compatibility")
     common.add_argument("--mi-backend", choices=("cpu", "cuda"), default="cpu",
-                        help="MI scorer (default cpu). CUDA uses one local resample at a time.")
+                        help="MI scorer (default cpu). CUDA uses one local inference task at a time.")
+    common.add_argument("--cuda-seeds-per-task", type=bootstrap_count,
+                        help="Seeds per local Sprocket CUDA task (default 10; 1 uses single-seed tasks)")
     common.add_argument("-M", "--apmi-null-model", choices=("pchip", "affine"), help="Current default PCHIP")
     common.add_argument("-pb", "--p-value-bootstrap", type=float, help="Current TF=.001, SIG=.0005; legacy=1e-7")
     common.add_argument("-n", "--bootstrap-num", type=bootstrap_count, help="Number of networks (default100)")
@@ -865,7 +867,11 @@ def main(argv=None):
         if args.mi_backend == "cuda" and args.sprocket_config is not None:
             raise ValueError("Local CUDA requires the generated Sprocket configuration with one scatter slot")
         if args.mi_backend == "cuda" and args.jobs not in (None, 1):
-            raise ValueError("Local CUDA requires one active resample. Omit --jobs or use --jobs 1.")
+            raise ValueError("Local CUDA requires one active inference task. Omit --jobs or use --jobs 1.")
+        cuda_sprocket = engine == "sprocket" and args.mi_backend == "cuda"
+        if args.cuda_seeds_per_task is not None and not cuda_sprocket:
+            raise ValueError("--cuda-seeds-per-task requires Sprocket with --mi-backend cuda")
+        cuda_seeds_per_task = (args.cuda_seeds_per_task or 10) if cuda_sprocket else None
         expression = normalized_input(args.exp_file, "Expression matrix")
         hubs = normalized_input(args.hub_genes, "Hub file")
         config = Path(args.config_dir).expanduser().resolve() if args.config_dir else PACKAGE / "config"
@@ -912,6 +918,8 @@ def main(argv=None):
               "verify_raw_hashes": args.verify_raw_hashes, "network_qc": args.network_qc, "mi_backend": mi_backend}
     if cuda_device is not None:
         record["cuda_device"] = cuda_device
+    if cuda_seeds_per_task is not None:
+        record["cuda_seeds_per_task"] = cuda_seeds_per_task
     environment = execution_env()
     try:
         job_file = output / "sjaracne_workflow.yml"
@@ -928,6 +936,8 @@ def main(argv=None):
             job["SJARACNe.verify_raw_hashes"] = args.verify_raw_hashes
             job["SJARACNe.network_qc"] = args.network_qc
             job["SJARACNe.mi_backend"] = mi_backend
+            if cuda_seeds_per_task is not None:
+                job["SJARACNe.cuda_seeds_per_task"] = cuda_seeds_per_task
             # Only per-task requests enter WDL; --jobs/--memory configure the engine.
             for name in ("prepare_memory", "inference_memory", "consensus_memory"):
                 job["SJARACNe." + name] = getattr(args, name)

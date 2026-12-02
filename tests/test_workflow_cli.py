@@ -129,6 +129,7 @@ class TestWorkflowCli(unittest.TestCase):
         self.assertEqual(record["state"], "complete")
         self.assertEqual(record["engine"], "sprocket")
         self.assertEqual(record["mi_backend"], "cpu")
+        self.assertNotIn("SJARACNe.cuda_seeds_per_task", job)
         for filename in CLI.FINAL_OUTPUTS.values():
             self.assertTrue((self.output / filename).is_file())
         self.assertLessEqual(CLI.FINAL_OUTPUTS.keys(), record["published_outputs"].keys())
@@ -150,13 +151,30 @@ class TestWorkflowCli(unittest.TestCase):
                 self.assertNotIn("mi_backend", manifest["scientific_options"])
                 if engine == "sprocket":
                     self.assertEqual(self.read_job()["SJARACNe.mi_backend"], "cuda")
+                    self.assertEqual(self.read_job()["SJARACNe.cuda_seeds_per_task"], 10)
+                    self.assertEqual(manifest["cuda_seeds_per_task"], 10)
                     self.assertIn("concurrency = 1", (self.output / "sprocket.toml").read_text())
                 else:
                     self.assertEqual(self.read_job()["mi_backend"], "cuda")
+                    self.assertNotIn("cuda_seeds_per_task", self.read_job())
                     command = launch.call_args.args[0]
                     self.assertNotIn("--parallel", command)
                     preserved = [value for flag, value in zip(command, command[1:]) if flag == "--preserve-environment"]
                     self.assertIn("CUDA_VISIBLE_DEVICES", preserved)
+
+    def test_cuda_batch_size_one_uses_the_single_seed_workflow(self):
+        with mock.patch.object(CLI, "check_cuda", return_value="NVIDIA test GPU"):
+            result, _ = self.invoke(self.base + ["--mi-backend", "cuda", "--cuda-seeds-per-task", "1",
+                                                "--no-network-qc"])
+        self.assertEqual(result, 0)
+        self.assertEqual(self.read_job()["SJARACNe.cuda_seeds_per_task"], 1)
+
+    def test_cpu_and_cwl_reject_cuda_batch_size(self):
+        for options in ((), ("--engine", "cwl", "--mi-backend", "cuda")):
+            with self.subTest(options=options):
+                with self.assertRaises(SystemExit):
+                    self.invoke(self.base + ["--cuda-seeds-per-task", "10", "--no-network-qc", *options])
+                self.assertFalse(self.output.exists())
 
     def test_cuda_workflow_rejects_unsupported_order_and_scheduler_options_early(self):
         cases = (("--consensus-order", "dpi-first"), ("--jobs", "2"),

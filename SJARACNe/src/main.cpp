@@ -18,12 +18,13 @@
 #include "consensus.h"
 #include "matrix.h"
 #ifdef SJARACNE_ENABLE_CUDA
+#include <filesystem>
 #include "../../tools/apmi_cuda/apmi_cuda.h"
 #endif
 
 //------------------------------------------------------------------------------------
 
-const int NUM_OPTIONS = 33;
+const int NUM_OPTIONS = 34;
 
 const char *option[NUM_OPTIONS] =
 {
@@ -58,6 +59,8 @@ const char *option[NUM_OPTIONS] =
 "                   requires -N 40, m=50..10000 and p=1e-7..0.05; no tail flag",
 "--mi-backend <cpu|cuda> AP-MI backend, default: cpu; cuda requires the optional build",
 "--cuda-check       Report the CUDA device for the optional build and exit",
+"--cuda-seed-count <count> Estimate consecutive CUDA raw-MI seeds starting at -S;\n"
+"                   write TF_run_<seed>.adj files in the working directory",
 "-N <npar_limit>    Maximum allowed value of npar, default: 20",
 "-S <Seed>	    Initial seed for random number generator, default: 1",
 "-n <level>         Array measurement noise level, default: 0",
@@ -155,26 +158,28 @@ int parseDynamicDpiReference(const std::string& argument)
 //------------------------------------------------------------------------------------
 
 /**
- * Parse the inclusive support cutoff from decimal digits.
+ * Parse a positive integer from decimal digits.
  * Signs, fractions and partially parsed values are rejected before conversion;
  * the supported run-count range is also bounded by INT_MAX in the manifest.
  *
- * @param text Literal value supplied to --min-recurrence.
- * @return A cutoff in [1, INT_MAX].
+ * @param optionName Name of the option receiving the value.
+ * @param text Literal value supplied to the option.
+ * @return An integer in [1, INT_MAX].
  * @throws std::string If the token is not a supported positive integer.
  */
-int parsePositiveConsensusInteger(const std::string& text)
+int parsePositiveInteger(const char *optionName, const std::string& text)
 {
+   const std::string option = std::string("Option '") + optionName + "'";
    if (text.empty())
-      throw std::string("Option '--min-recurrence' requires a positive integer.");
+      throw option + " requires a positive integer.";
    for (std::string::const_iterator c = text.begin(); c != text.end(); ++c)
       if (*c < '0' || *c > '9')
-         throw std::string("Option '--min-recurrence' requires a positive integer.");
+         throw option + " requires a positive integer.";
    errno = 0;
    char *end = NULL;
    const long value = std::strtol(text.c_str(), &end, 10);
    if (errno == ERANGE || *end != '\0' || value < 1 || value > INT_MAX)
-      throw std::string("Option '--min-recurrence' must be in [1,2147483647].");
+      throw option + " must be in [1,2147483647].";
    return static_cast<int>(value);
 }
 
@@ -183,6 +188,7 @@ Parameter parseParameter(int argc, char *argv[])
    Parameter p; // initializes parameters to default values
 
    std::string temp;
+   const char *seedArgument = NULL;
 
    int nextArgument = 1;
    while (nextArgument < argc && argv[nextArgument][0] == '-' &&
@@ -244,6 +250,11 @@ Parameter parseParameter(int argc, char *argv[])
                   throw std::string("Option '--mi-backend' requires 'cpu' or 'cuda'.");
                p.cudaMi = value == "cuda";
             }
+            else if (name == "cuda-seed-count")
+            {
+               const std::string value = inlineValue ? longArgument.substr(equal + 1) : takeValue();
+               p.cudaSeedCount = parsePositiveInteger("--cuda-seed-count", value);
+            }
             else if (name == "consensus-inputs")
             {
                p.consensusInputs = inlineValue ? longArgument.substr(equal + 1) : takeValue();
@@ -253,7 +264,7 @@ Parameter parseParameter(int argc, char *argv[])
             else if (name == "min-recurrence")
             {
                const std::string value = inlineValue ? longArgument.substr(equal + 1) : takeValue();
-               p.minRecurrence = parsePositiveConsensusInteger(value);
+               p.minRecurrence = parsePositiveInteger("--min-recurrence", value);
                p.minRecurrenceSpecified = true;
             }
             else if (name == "dynamic-dpi")
@@ -293,7 +304,7 @@ Parameter parseParameter(int argc, char *argv[])
                       throw std::string("Option '-M' requires the bundled model name 'pchip'.");
                    break;
          case 'N': p.nparLimit  = std::atoi(takeValue()); break; // max npar value
-         case 'S': p.seed       = std::atoi(takeValue()); break; // seed
+         case 'S': seedArgument = takeValue(); break;            // seed
          case 'n': p.correction = std::atof(takeValue()); break; // correction for noise
          case 'o': p.outfile    = takeValue(); break;            // output file
          case 'p': p.pvalue     = parseFiniteNumericOption("-p", takeValue()); break; // p-value
@@ -333,6 +344,8 @@ Parameter parseParameter(int argc, char *argv[])
       const std::string name = remaining.substr(0, remaining.find('='));
       if (name == "--mi-backend")
          throw std::string("Option '--mi-backend' cannot follow positional arguments or '--'.");
+      if (name == "--cuda-seed-count")
+         throw std::string("Option '--cuda-seed-count' cannot follow positional arguments or '--'.");
       if (name == "--dynamic-dpi" || name == "--dpi-href" ||
           name == "--dpi-slope" || name == "--dpi-max" || name == "--dpi-offset" ||
           name == "--raw-mi" || name == "--consensus-inputs" || name == "--min-recurrence")
@@ -340,7 +353,17 @@ Parameter parseParameter(int argc, char *argv[])
                "' was not parsed; these options cannot follow positional arguments or '--'.";
    }
 
+   if (seedArgument != NULL)
+      p.seed = p.cudaSeedCount == 0 ? std::atoi(seedArgument) : parsePositiveInteger("-S", seedArgument);
    checkParameter(p);
+
+   if (p.cudaSeedCount != 0)
+   {
+      if (!p.cudaMi || !p.rawMi)
+         throw std::string("Option '--cuda-seed-count' requires '--mi-backend cuda' and '--raw-mi'.");
+      if (p.cudaSeedCount - 1 > INT_MAX - p.seed)
+         throw std::string("The CUDA batch extends beyond the maximum seed 2147483647.");
+   }
 
    std::cout << "Displaying parameters" << std::endl;
    displayParameter(p);
@@ -407,31 +430,27 @@ void findEstimatorMatchedThreshold(int n, Parameter& p)
 
 //------------------------------------------------------------------------------------
 
-void runStandard(int argc, char *argv[])
+void readExpressionData(const Parameter& p, Microarray_Set& data)
 {
-   Parameter p = parseParameter(argc, argv);
-#ifdef SJARACNE_ENABLE_CUDA
-   if (p.cudaMi)
-   {
-      const std::string device = apmi_cuda::cudaDeviceDescription();
-      std::cout << "[MI] CUDA device: " << device << std::endl;
-   }
-#endif
-   std::srand(p.seed);
-   // Reject existing-file aliases for explicit outputs before processing.
-   // The consensus builder adds manifest raw inputs to this check; the final
-   // check below also covers any generated default output filename.
-   if (p.rawMi || !p.consensusInputs.empty())
-      validateNativeOutputPaths(p, std::vector<std::string>());
-   Microarray_Set data;
-
    data.read(p.infile);
 
    if (p.mean > 0.0 || p.cv > 0.0)
       std::cout << data.filter(p.mean, p.cv)
                 << " markers disabled due to lack of dynamic range."
                 << std::endl << std::endl;
+}
 
+#ifdef SJARACNE_ENABLE_CUDA
+void requireNewCudaBatchOutput(const std::string& path)
+{
+   if (std::filesystem::exists(std::filesystem::symlink_status(path)))
+      throw std::string("Refusing to replace existing CUDA batch output: ") + path;
+}
+#endif
+
+void reconstructSeed(Parameter& p, Microarray_Set& data,
+                     std::unique_ptr<apmi_cuda::CudaResampleScorer> *cudaCache = NULL)
+{
    std::vector<int> lower, upper, selected, *arrays = NULL;
 
    int controlId = -1;
@@ -666,7 +685,7 @@ void runStandard(int argc, char *argv[])
       data.addNoise();
 
       data.createEdgeMatrix(nsample, matrix, p.threshold, controlId, p.correction,
-                            p.nparLimit, ids, arrays, p.cudaMi);
+                            p.nparLimit, ids, arrays, p.cudaMi, cudaCache);
    }
 
    bool dpiApplied = false;
@@ -721,6 +740,10 @@ void runStandard(int argc, char *argv[])
    // them immediately before either diagnostic or network output is written.
    if (p.rawMi || !p.consensusInputs.empty())
       validateNativeOutputPaths(p, consensusRawInputs);
+#ifdef SJARACNE_ENABLE_CUDA
+   if (p.cudaSeedCount != 0)
+      requireNewCudaBatchOutput(p.outfile);
+#endif
 
    if (!p.dpiWitnessFile.empty())
    {
@@ -741,6 +764,77 @@ void runStandard(int argc, char *argv[])
              << " pruned_edges=" << dpiStatistics.prunedEdges
              << " post_edges=" << dpiStatistics.postEdges
              << " dpi_applied=" << (dpiApplied ? 1 : 0) << std::endl;
+}
+
+//------------------------------------------------------------------------------------
+
+#ifdef SJARACNE_ENABLE_CUDA
+std::string cudaBatchOutputName(int seed)
+{
+   std::ostringstream filename;
+   filename << "TF_run_" << std::setfill('0') << std::setw(3) << seed << ".adj";
+   return filename.str();
+}
+
+void runCudaSeedBatch(const Parameter& batch, const std::string& device)
+{
+   if (!batch.outfile.empty() && batch.outfile != cudaBatchOutputName(batch.seed))
+      throw std::string("CUDA batch '-o' must match the first output filename: ") +
+            cudaBatchOutputName(batch.seed);
+
+   Parameter output = batch;
+   for (int offset = 0; offset < batch.cudaSeedCount; ++offset)
+   {
+      output.outfile = cudaBatchOutputName(batch.seed + offset);
+      requireNewCudaBatchOutput(output.outfile);
+      validateNativeOutputPaths(output, std::vector<std::string>());
+   }
+
+   Microarray_Set pristine;
+   readExpressionData(batch, pristine);
+   Microarray_Set data;
+   std::unique_ptr<apmi_cuda::CudaResampleScorer> cuda;
+   for (int offset = 0; offset < batch.cudaSeedCount; ++offset)
+   {
+      Parameter p = batch;
+      p.seed += offset;
+      p.outfile = cudaBatchOutputName(p.seed);
+      std::cout << "[BATCH] seed=" << p.seed << std::endl;
+      std::cout << "[MI] CUDA device: " << device << std::endl;
+
+      // Tie-breaking noise and marker variances mutate the expression data.
+      // Restore the same starting values and RNG as a fresh native process.
+      data = pristine;
+      std::srand(p.seed);
+      reconstructSeed(p, data, &cuda);
+   }
+}
+#endif
+
+void runStandard(int argc, char *argv[])
+{
+   Parameter p = parseParameter(argc, argv);
+#ifdef SJARACNE_ENABLE_CUDA
+   if (p.cudaMi)
+   {
+      const std::string device = apmi_cuda::cudaDeviceDescription();
+      if (p.cudaSeedCount != 0)
+      {
+         runCudaSeedBatch(p, device);
+         return;
+      }
+      std::cout << "[MI] CUDA device: " << device << std::endl;
+   }
+#endif
+   std::srand(p.seed);
+   // Reject existing-file aliases for explicit outputs before processing.
+   // The consensus builder adds manifest raw inputs to this check; the final
+   // check in reconstructSeed also covers generated default filenames.
+   if (p.rawMi || !p.consensusInputs.empty())
+      validateNativeOutputPaths(p, std::vector<std::string>());
+   Microarray_Set data;
+   readExpressionData(p, data);
+   reconstructSeed(p, data);
 }
 
 //------------------------------------------------------------------------------------

@@ -23,6 +23,7 @@ PACKAGE = Path(__file__).resolve().parents[1]
 SCHEMA = "sjaracne-wdl-parameters-v3"
 CUDA_DEVICE_PREFIX = "[MI] CUDA device: "
 CUDA_CONFIGURATION = {"lanes_per_pair": 8, "score_precision": "fp32", "split_precision": "fp64"}
+CUDA_BATCH_SEED_PREFIX = "[BATCH] seed="
 
 
 def sha256(path):
@@ -207,6 +208,11 @@ def prepare(request):
     if "bootstrap_num" in request and integer(request["bootstrap_num"], "bootstrap_num") != parameters["bootstrap_num"]:
         raise ValueError("Scatter bootstrap_num differs from the scientific settings")
     mi_backend = validate_mi_backend(request.get("mi_backend", "cpu"), parameters)
+    batch_size = request.get("cuda_seeds_per_task")
+    if batch_size is not None:
+        if mi_backend != "cuda":
+            raise ValueError("cuda_seeds_per_task requires the CUDA backend")
+        integer(batch_size, "cuda_seeds_per_task")
     fingerprint = runtime_fingerprint(request.get("aracne_config_dir"), mi_backend)
     validate_inputs(str(expression), str(hubs), "hub_overlap_validation.txt")
     normalize_lf(expression, "expression.exp")
@@ -309,6 +315,26 @@ def native_command(request, parameters, mi_backend="cpu"):
     return command
 
 
+def inference_provenance(seed, command, returncode, settings, settings_digest, stdout_path):
+    """Build a producer receipt from the executed command and its seed log."""
+    mi_backend = settings.get("mi_backend", "cpu")
+    provenance = {"seed": seed, "argv": command, "returncode": returncode,
+                  "runtime": settings["runtime"], "input_sha256": settings["input_sha256"],
+                  "prepared_settings_sha256": settings_digest, "mi_backend": mi_backend}
+    if mi_backend == "cuda":
+        with stdout_path.open(encoding="utf-8", errors="replace") as stdout:
+            devices = [line[len(CUDA_DEVICE_PREFIX):].strip() for line in stdout if line.startswith(CUDA_DEVICE_PREFIX)]
+        if len(devices) == 1 and devices[0]:
+            provenance.update(cuda_device=devices[0], cuda_configuration=CUDA_CONFIGURATION)
+        elif returncode == 0:
+            provenance["error"] = "CUDA inference did not report its device"
+    if returncode == 0 and "error" not in provenance:
+        output = Path(adjacency_name(seed))
+        provenance["adjacency_sha256"] = sha256(output)
+        provenance["adjacency_size_bytes"] = output.stat().st_size
+    return provenance
+
+
 def infer(request):
     """Run one seeded reconstruction and retain native logs and provenance.
 
@@ -336,25 +362,92 @@ def infer(request):
     stdout_path = Path("native.stdout.txt")
     with stdout_path.open("x") as stdout, Path("native.stderr.txt").open("x") as stderr:
         result = subprocess.run(command, stdout=stdout, stderr=stderr, check=False)
-    provenance = {"seed": request["seed"], "argv": command, "returncode": result.returncode,
-                  "runtime": settings["runtime"], "input_sha256": settings["input_sha256"],
-                  "prepared_settings_sha256": sha256(request["settings"]), "mi_backend": mi_backend}
-    if mi_backend == "cuda":
-        with stdout_path.open(encoding="utf-8", errors="replace") as stdout:
-            devices = [line[len(CUDA_DEVICE_PREFIX):].strip() for line in stdout if line.startswith(CUDA_DEVICE_PREFIX)]
-        if len(devices) == 1 and devices[0]:
-            provenance.update(cuda_device=devices[0], cuda_configuration=CUDA_CONFIGURATION)
-        elif result.returncode == 0:
-            provenance["error"] = "CUDA inference did not report its device"
-    if result.returncode == 0 and "error" not in provenance:
-        provenance["adjacency_sha256"] = sha256(output)
-        provenance["adjacency_size_bytes"] = output.stat().st_size
+    provenance = inference_provenance(request["seed"], command, result.returncode, settings,
+                                     sha256(request["settings"]), stdout_path)
     write_json("run_provenance.json", provenance)
     if result.returncode:
         print(Path("native.stderr.txt").read_text(), file=sys.stderr)
         raise RuntimeError("Native inference failed; see native.stdout.txt/native.stderr.txt")
     if "error" in provenance:
         raise RuntimeError(provenance["error"])
+
+
+def split_batch_stdout(path, seeds):
+    """Return the native stdout lines for each requested seed in batch order."""
+    with path.open(encoding="utf-8", errors="replace") as handle:
+        if len(seeds) == 1:
+            return {seeds[0]: list(handle)}
+        logs = {}
+        current = None
+        for line in handle:
+            if line.startswith(CUDA_BATCH_SEED_PREFIX):
+                seed_index = len(logs)
+                if (seed_index >= len(seeds)
+                        or line.strip() != CUDA_BATCH_SEED_PREFIX + str(seeds[seed_index])):
+                    raise RuntimeError("CUDA batch reported unexpected seed markers")
+                current = logs[seeds[seed_index]] = []
+            if current is not None:
+                current.append(line)
+    if len(logs) != len(seeds):
+        raise RuntimeError("CUDA batch did not report every requested seed")
+    return logs
+
+
+def infer_batch(request):
+    """Run contiguous CUDA seeds in one native process and publish seed receipts."""
+    settings = checked_settings(request)
+    if settings.get("mi_backend") != "cuda":
+        raise ValueError("Batched inference requires the CUDA backend")
+    parameters = settings["parameters"]
+    first_seed = integer(request["first_seed"], "first_seed", maximum=parameters["bootstrap_num"])
+    seed_count = integer(request["seed_count"], "seed_count", maximum=parameters["bootstrap_num"] - first_seed + 1)
+    seeds = range(first_seed, first_seed + seed_count)
+    command = native_command(dict(request, seed=first_seed), parameters, "cuda")
+    if seed_count > 1:
+        command += ["--cuda-seed-count", str(seed_count)]
+    adjacencies = [Path(adjacency_name(seed)) for seed in seeds]
+    for path in adjacencies:
+        if path.exists() or path.is_symlink():
+            raise ValueError("Refusing to overwrite an adjacency file: " + str(path))
+
+    batch_stdout = Path("native.batch.stdout.txt")
+    batch_stderr = Path("native.batch.stderr.txt")
+    with batch_stdout.open("x") as stdout, batch_stderr.open("x") as stderr:
+        result = subprocess.run(command, stdout=stdout, stderr=stderr, check=False)
+    if result.returncode:
+        print(batch_stderr.read_text(encoding="utf-8", errors="replace"), file=sys.stderr)
+        raise RuntimeError("Native CUDA batch failed; see native.batch.stdout.txt/native.batch.stderr.txt")
+
+    logs = split_batch_stdout(batch_stdout, seeds)
+    settings_digest = sha256(request["settings"])
+    batch = {"first_seed": first_seed, "seed_count": seed_count}
+    receipts, seed_stdout, seed_stderr = [], [], []
+    stderr = batch_stderr.read_text(encoding="utf-8", errors="replace")
+    for seed in seeds:
+        stdout_path = Path(f"native.{seed:03d}.stdout.txt")
+        stderr_path = Path(f"native.{seed:03d}.stderr.txt")
+        with stdout_path.open("x", encoding="utf-8", newline="\n") as handle:
+            handle.writelines(logs[seed])
+        # Stderr is shared by the entire native invocation.
+        with stderr_path.open("x", encoding="utf-8", newline="\n") as handle:
+            handle.write(stderr)
+        provenance = inference_provenance(seed, command, result.returncode, settings, settings_digest, stdout_path)
+        if "error" in provenance:
+            raise RuntimeError(provenance["error"] + f" for seed {seed}")
+        provenance["cuda_batch"] = batch
+        receipts.append((Path(f"run_{seed:03d}_provenance.json"), provenance))
+        seed_stdout.append(stdout_path)
+        seed_stderr.append(stderr_path)
+
+    for path, provenance in receipts:
+        write_json(path, provenance)
+    # Pass explicit numeric seed order to WDL, including when the filenames
+    # cross a decimal digit boundary.
+    for filename, paths in (("adjacencies.txt", adjacencies),
+                            ("run_provenance.txt", [path for path, _ in receipts]),
+                            ("native_stdout.txt", seed_stdout), ("native_stderr.txt", seed_stderr)):
+        with Path(filename).open("x", encoding="utf-8", newline="\n") as handle:
+            handle.writelines(f"{path}\n" for path in paths)
 
 
 def consensus(request):
@@ -598,10 +691,10 @@ def export_native_consensus(adjacency, output_dir, parameters):
 def main():
     """Dispatch an engine-localized JSON request to one WDL task stage."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("prepare", "infer", "consensus"))
+    parser.add_argument("stage", choices=("prepare", "infer", "infer-batch", "consensus"))
     parser.add_argument("request", help="Engine-localized JSON request file")
     args = parser.parse_args()
-    {"prepare": prepare, "infer": infer, "consensus": consensus}[args.stage](read_json(args.request))
+    {"prepare": prepare, "infer": infer, "infer-batch": infer_batch, "consensus": consensus}[args.stage](read_json(args.request))
 
 
 if __name__ == "__main__":

@@ -44,7 +44,6 @@
 #endif
 #include "util.h"
 #ifdef SJARACNE_ENABLE_CUDA
-#include <optional>
 #include "../../tools/apmi_cuda/apmi_cuda.h"
 #endif
 
@@ -2509,13 +2508,15 @@ double Microarray_Set::finalizeMI(double mi, int pairMaxNpar, int maNum, int pro
 void Microarray_Set::createEdgeMatrix(int maNum, Matrix& matrix, double threshold,
                                       int controlId, double noise2, int nparLimit,
                                       const std::vector<int>& ids,
-                                      const std::vector<int> *arrays, bool useCuda) const
+                                      const std::vector<int> *arrays, bool useCuda,
+                                      std::unique_ptr<apmi_cuda::CudaResampleScorer> *cudaCache) const
 {
    // if controlId == -1, there is no constraint (use all arrays to compute the
    // mutual information; if ids.size == 0, all genes will be computed; otherwise,
    // only selected genes will be computed; arrays points to a vector of array ids
    // used for mutual information computation
 
+   maxNpar = 0; // reset the diagnostic for each reconstruction in a CUDA batch
    std::time_t t1, t2;
    std::time(&t1); // get a timestamp to assess how much time this will take
 
@@ -2622,7 +2623,8 @@ void Microarray_Set::createEdgeMatrix(int maNum, Matrix& matrix, double threshol
 #ifdef SJARACNE_ENABLE_CUDA
    // CUDA tiles hold compact rank indices. Translate only the returned scores
    // back to marker IDs, retaining the shared traversal and insertion order.
-   std::optional<apmi_cuda::CudaResampleScorer> cuda;
+   std::unique_ptr<apmi_cuda::CudaResampleScorer> localCuda;
+   auto& cuda = cudaCache == NULL ? localCuda : *cudaCache;
    std::vector<int> markerByRank;
    std::vector<apmi_cuda::Pair> pairs;
    std::vector<apmi_cuda::Result> results;
@@ -2649,7 +2651,10 @@ void Microarray_Set::createEdgeMatrix(int maNum, Matrix& matrix, double threshol
    };
    if (useCuda && hasSource)
    {
-      cuda.emplace(rankCache, maNum, nparLimit);
+      if (cuda)
+         cuda->uploadRanks(rankCache);
+      else
+         cuda = std::make_unique<apmi_cuda::CudaResampleScorer>(rankCache, maNum, nparLimit);
       markerByRank.resize(numRankedMarkers);
       for (int marker = 0; marker < numMarkers; ++marker)
          if (rankRows[marker] >= 0)
@@ -2657,6 +2662,7 @@ void Microarray_Set::createEdgeMatrix(int maNum, Matrix& matrix, double threshol
       pairs.reserve(apmi_cuda::CudaResampleScorer::tilePairs);
    }
 #else
+   (void)cudaCache;
    if (useCuda)
       throw std::string("CUDA is unavailable in this build.");
 #endif

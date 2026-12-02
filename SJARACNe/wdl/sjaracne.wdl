@@ -85,6 +85,7 @@ workflow SJARACNe {
 
         # Native AP-MI backend for the seeded inference tasks.
         String mi_backend = "cpu"
+        Int? cuda_seeds_per_task
 
         # Per-task scheduling requests, not the backend's total memory budget.
         # The CLI's --jobs/--memory configure Sprocket separately, not WDL inputs.
@@ -129,24 +130,42 @@ workflow SJARACNe {
         aracne_config_dir = aracne_config_dir,
         options = options,
         mi_backend = mi_backend,
+        cuda_seeds_per_task = cuda_seeds_per_task,
         task_memory = prepare_memory,
     }
 
-    # One job per seed resamples observations, estimates AP-MI and retains
-    # edges passing the configured null-tail cutoff (PCHIP by current default).
-    # Consensus-first uses --raw-mi: these outputs have NO per-resample DPI.
-    # Explicit dpi-first/legacy applies DPI here before writing each graph.
-    # Backend CPU, memory and scatter limits determine actual concurrency.
-    scatter (index in range(bootstrap_num)) {
-        call resample_and_estimate_mi { input:
-            exp_file = prepare_inputs.expression,
-            probe_file = prepare_inputs.hubs,
-            aracne_config_dir = aracne_config_dir,
-            settings = prepare_inputs.parameters,
-            seed = index + 1,
-            task_memory = inference_memory,
+    Int batch_size = select_first([cuda_seeds_per_task, if mi_backend == "cuda" then 10 else 1])
+    Boolean batched = mi_backend == "cuda" && batch_size > 1
+    if (batched) {
+        scatter (batch in chunk(range(bootstrap_num), batch_size)) {
+            call resample_cuda_batch { input:
+                exp_file = prepare_inputs.expression,
+                probe_file = prepare_inputs.hubs,
+                aracne_config_dir = aracne_config_dir,
+                settings = prepare_inputs.parameters,
+                first_seed = batch[0] + 1,
+                seed_count = length(batch),
+                task_memory = inference_memory,
+            }
         }
     }
+
+    # CPU and explicit one-seed CUDA runs keep the single-seed task.
+    if (!batched) {
+        scatter (index in range(bootstrap_num)) {
+            call resample_and_estimate_mi { input:
+                exp_file = prepare_inputs.expression,
+                probe_file = prepare_inputs.hubs,
+                aracne_config_dir = aracne_config_dir,
+                settings = prepare_inputs.parameters,
+                seed = index + 1,
+                task_memory = inference_memory,
+            }
+        }
+    }
+
+    Array[File] seed_adjacencies = if batched then flatten(select_first([resample_cuda_batch.adjacencies])) else select_first([resample_and_estimate_mi.adjacency])
+    Array[File] seed_provenance = if batched then flatten(select_first([resample_cuda_batch.run_provenance])) else select_first([resample_and_estimate_mi.provenance])
 
     # Wait for every seed and verify matching graph/provenance receipts.
     # Consensus-first: retain edges with support >= K, average MI only over
@@ -159,8 +178,8 @@ workflow SJARACNe {
         probe_file = prepare_inputs.hubs,
         aracne_config_dir = aracne_config_dir,
         settings = prepare_inputs.parameters,
-        adjacencies = resample_and_estimate_mi.adjacency,
-        run_provenance = resample_and_estimate_mi.provenance,
+        adjacencies = seed_adjacencies,
+        run_provenance = seed_provenance,
         verify_raw_hashes = verify_raw_hashes,
         task_memory = consensus_memory,
     }
@@ -184,10 +203,10 @@ workflow SJARACNe {
         File bootstrap_info = build_consensus_network.bootstrap_info
         File parameter_info = build_consensus_network.parameter_info
         # Per-seed artifacts and prepared settings remain available for auditing.
-        Array[File] adjacencies = resample_and_estimate_mi.adjacency
-        Array[File] run_provenance = resample_and_estimate_mi.provenance
-        Array[File] native_stdout = resample_and_estimate_mi.native_stdout
-        Array[File] native_stderr = resample_and_estimate_mi.native_stderr
+        Array[File] adjacencies = seed_adjacencies
+        Array[File] run_provenance = seed_provenance
+        Array[File] native_stdout = if batched then flatten(select_first([resample_cuda_batch.native_stdout])) else select_first([resample_and_estimate_mi.native_stdout])
+        Array[File] native_stderr = if batched then flatten(select_first([resample_cuda_batch.native_stderr])) else select_first([resample_and_estimate_mi.native_stderr])
         File validation_report = prepare_inputs.validation_report
         File parameters = prepare_inputs.parameters
         File consensus_provenance = build_consensus_network.provenance
@@ -216,6 +235,7 @@ task prepare_inputs {
         WorkflowOptions options
         String task_memory = "2 GiB"
         String mi_backend = "cpu"
+        Int? cuda_seeds_per_task
     }
 
     # Pass data via a localized JSON file, not shell-expanded user arguments.
@@ -225,6 +245,7 @@ task prepare_inputs {
         aracne_config_dir: aracne_config_dir,
         parameters: options,
         mi_backend: mi_backend,
+        cuda_seeds_per_task: cuda_seeds_per_task,
     })
 
     command <<<
@@ -296,6 +317,51 @@ task resample_and_estimate_mi {
     meta {
         name: "Resample observations and estimate MI"
         description: "Estimate significant MI edges for one seeded resample. Consensus-first emits raw MI without DPI; explicit dpi-first and legacy profiles also prune this resample."
+    }
+}
+
+# Run contiguous CUDA seeds in one process. Retain one graph and one receipt
+# per seed and pass them to consensus in numeric seed order.
+task resample_cuda_batch {
+    input {
+        File exp_file
+        File probe_file
+        Directory? aracne_config_dir
+        File settings
+        Int first_seed
+        Int seed_count
+        String task_memory = "4 GiB"
+    }
+
+    env File request = write_json(object {
+        exp_file: exp_file,
+        probe_file: probe_file,
+        aracne_config_dir: aracne_config_dir,
+        settings: settings,
+        first_seed: first_seed,
+        seed_count: seed_count,
+    })
+
+    command <<<
+        set -euo pipefail
+        python3 -m SJARACNe.bin.wdl_workflow infer-batch "$request"
+    >>>
+
+    output {
+        Array[File] adjacencies = read_lines("adjacencies.txt")
+        Array[File] run_provenance = read_lines("run_provenance.txt")
+        Array[File] native_stdout = read_lines("native_stdout.txt")
+        Array[File] native_stderr = read_lines("native_stderr.txt")
+    }
+
+    requirements {
+        cpu: 1
+        memory: task_memory
+    }
+
+    meta {
+        name: "Resample and estimate MI for a batch of CUDA seeds"
+        description: "Keep one CUDA process for several independent seeded resamples and publish each raw graph with its own provenance."
     }
 }
 

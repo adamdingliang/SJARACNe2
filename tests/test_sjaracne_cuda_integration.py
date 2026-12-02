@@ -66,3 +66,41 @@ class TestNativeCudaIntegration(unittest.TestCase):
                         self.assertFalse(cpu)
                     for edge, expected in cpu.items():
                         self.assertAlmostEqual(cuda[edge], expected, delta=1e-5, msg=edge)
+
+    def test_batch_restarts_each_seed_from_pristine_expression(self):
+        args = [
+            self.cuda, "-i", str(FIXTURE / "tied_counts.exp"),
+            "-s", str(FIXTURE / "tied_hubs.txt"), "--raw-mi", "--mi-backend", "cuda",
+            "-u", "80%", "-N", "40", "-t", "0.05",
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            batch = Path(directory) / "batch"
+            standalone = Path(directory) / "standalone"
+            blocked = Path(directory) / "blocked"
+            for output in (batch, standalone, blocked):
+                output.mkdir()
+
+            command = [*args, "-S", "17", "--cuda-seed-count", "3", "-o", "TF_run_017.adj"]
+            existing = blocked / "TF_run_018.adj"
+            existing.write_bytes(b"preserve this file")
+            refused = subprocess.run(command, cwd=blocked, capture_output=True, text=True, check=False)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("Refusing to replace existing CUDA batch output", refused.stderr)
+            self.assertEqual(existing.read_bytes(), b"preserve this file")
+            self.assertFalse((blocked / "TF_run_017.adj").exists())
+
+            result = subprocess.run(command, cwd=batch, capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            markers = [line for line in result.stdout.splitlines() if line.startswith("[BATCH]")]
+            self.assertEqual(markers, [f"[BATCH] seed={seed}" for seed in range(17, 20)])
+            self.assertEqual(result.stdout.count("[MI] CUDA device: "), 3)
+
+            for seed in range(17, 20):
+                with self.subTest(seed=seed):
+                    name = f"TF_run_{seed:03d}.adj"
+                    individual = subprocess.run(
+                        [*args, "-S", str(seed), "-o", name], cwd=standalone,
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(individual.returncode, 0, individual.stdout + individual.stderr)
+                    self.assertEqual((batch / name).read_bytes(), (standalone / name).read_bytes())

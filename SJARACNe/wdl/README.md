@@ -207,6 +207,11 @@ set `SJARACNe.mi_backend` to `cuda` in the WDL job inputs. Use a local
 backend configuration with `[run.workflow.scatter]` set to
 `concurrency = 1` for a single GPU. The CLI generates this setting
 automatically for `--mi-backend cuda` on the trusted local backend.
+CUDA tasks default to 10 sequential seeds per native process. Set
+`SJARACNe.cuda_seeds_per_task` in a direct WDL job or use
+`--cuda-seeds-per-task` on the CLI to override the batch size. Each seed
+still produces its own adjacency and provenance. The final batch can be
+shorter, and the workflow collects the per-seed files before consensus.
 `--sprocket-config` selects a trusted custom backend configuration, which owns
 concurrency and the overall budget; do not combine it with `--jobs` or `--serial`.
 Per-task memory requests still enter WDL.
