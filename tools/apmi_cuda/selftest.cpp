@@ -221,6 +221,10 @@ int main()
          {"subwarp8 fp64 shared", Mapping::subwarp8, Precision::fp64, Scratch::shared, 32, 7},
          {"subwarp8 fp32 global", Mapping::subwarp8, Precision::fp32, Scratch::global, 32, 7},
          {"subwarp8 fp32 shared", Mapping::subwarp8, Precision::fp32, Scratch::shared, 32, 7},
+         // Five pairs in a tile let the first half warp reuse its workspace
+         // twice while the other half warp finishes after its second pair.
+         {"subwarp16 fp32 global", Mapping::subwarp16, Precision::fp32, Scratch::global, 32, 5},
+         {"subwarp16 fp32 shared", Mapping::subwarp16, Precision::fp32, Scratch::shared, 32, 5},
          {"warp fp64 global", Mapping::warp, Precision::fp64, Scratch::global, 96, 7},
          {"warp fp32 global", Mapping::warp, Precision::fp32, Scratch::global, 96, 7},
          {"warp fp64 shared", Mapping::warp, Precision::fp64, Scratch::shared, 96, 7},
@@ -241,6 +245,9 @@ int main()
                checkPairs(rankFixtures(n), n, 40, reusePairs, config, stats);
          if (config.mapping == Mapping::subwarp8)
             for (int n : {7, 8, 9})
+               checkPairs(rankFixtures(n), n, 40, reusePairs, config, stats);
+         if (config.mapping == Mapping::subwarp16)
+            for (int n : {15, 16, 17})
                checkPairs(rankFixtures(n), n, 40, reusePairs, config, stats);
          checkPairs(exactSplitBoundaryRanks(), 120, 40, {{0, 1}, {1, 0}}, config, stats);
          checkPairs(overflowRanks, 6, 1,
@@ -267,6 +274,10 @@ int main()
          {"subwarp4 fp32 shared geometry", Mapping::subwarp4, Precision::fp32, Scratch::shared, 64, 17},
          {"subwarp4 fp32 global geometry", Mapping::subwarp4, Precision::fp32, Scratch::global, 128, 17},
          {"subwarp4 fp32 global geometry", Mapping::subwarp4, Precision::fp32, Scratch::global, 256, 17},
+         {"subwarp16 fp32 global geometry", Mapping::subwarp16, Precision::fp32, Scratch::global, 128, 17},
+         {"subwarp16 fp32 global geometry", Mapping::subwarp16, Precision::fp32, Scratch::global, 256, 17},
+         {"subwarp16 fp32 shared geometry", Mapping::subwarp16, Precision::fp32, Scratch::shared, 128, 17},
+         {"subwarp16 fp32 shared geometry", Mapping::subwarp16, Precision::fp32, Scratch::shared, 256, 17},
       };
       for (const auto& config : geometryConfigs)
       {

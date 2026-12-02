@@ -268,12 +268,17 @@ void launchTile(Mapping mapping, int blocks, int threads, std::size_t shared_byt
                 const int* ranks, int n, int limit, const Pair* pairs, std::size_t count,
                 unsigned char* workspace, std::size_t stride, Result* out)
 {
-    if (mapping == Mapping::subwarp4) {
-        if constexpr (std::is_same_v<Real, float>)
-            scoreWarpTile<Trace, float, 4><<<blocks, threads, shared_bytes>>>(
-                ranks, n, limit, pairs, count, workspace, stride, out);
-        else
-            throw std::invalid_argument("four-lane subwarp scoring requires FP32");
+    if (mapping == Mapping::subwarp4 || mapping == Mapping::subwarp16) {
+        if constexpr (std::is_same_v<Real, float>) {
+            if (mapping == Mapping::subwarp4)
+                scoreWarpTile<Trace, float, 4><<<blocks, threads, shared_bytes>>>(
+                    ranks, n, limit, pairs, count, workspace, stride, out);
+            else
+                scoreWarpTile<Trace, float, 16><<<blocks, threads, shared_bytes>>>(
+                    ranks, n, limit, pairs, count, workspace, stride, out);
+        } else {
+            throw std::invalid_argument("four- and sixteen-lane subwarp mappings require FP32");
+        }
     } else if (mapping == Mapping::subwarp8) {
         scoreWarpTile<Trace, Real, 8><<<blocks, threads, shared_bytes>>>(
             ranks, n, limit, pairs, count, workspace, stride, out);
@@ -304,13 +309,14 @@ GpuTimings scoreGpu(const std::vector<int>& ranks, int n, int limit,
     case Mapping::thread: break;
     case Mapping::subwarp4: lanes_per_pair = 4; break;
     case Mapping::subwarp8: lanes_per_pair = 8; break;
+    case Mapping::subwarp16: lanes_per_pair = 16; break;
     case Mapping::warp: lanes_per_pair = 32; break;
     }
     const bool shared_scratch = scratch == Scratch::shared;
     if (cooperative && threads % 32 != 0)
         throw std::invalid_argument("warp and subwarp mappings require a block size divisible by 32");
-    if (mapping == Mapping::subwarp4 && precision != Precision::fp32)
-        throw std::invalid_argument("four-lane subwarp scoring requires FP32");
+    if ((mapping == Mapping::subwarp4 || mapping == Mapping::subwarp16) && precision != Precision::fp32)
+        throw std::invalid_argument("four- and sixteen-lane subwarp mappings require FP32");
     if (shared_scratch && !cooperative)
         throw std::invalid_argument("shared scratch requires a warp or subwarp mapping");
     out.resize(pairs.size());

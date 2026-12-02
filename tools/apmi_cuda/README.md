@@ -1,7 +1,7 @@
 # Standalone CUDA AP-MI benchmark
 
 This experiment compares one independent CUDA thread per pair with teams of
-four, eight, or 32 lanes per pair. Each worker owns one scratch slot and reuses it for
+four, eight, 16, or 32 lanes per pair. Each worker owns one scratch slot and reuses it for
 its grid-stride assignments. In the cooperative mappings, lanes count quadrants
 and pack observations, while the team leader evaluates splits and accumulates MI in CPU
 order. The runner uploads a resample's CPU rank cache once and streams bounded
@@ -52,12 +52,12 @@ benchmark currently handles inference with the native noise correction
 disabled. It checks the exact retained-pair decisions from the native cutoff
 and reports bitwise score differences and absolute, relative, and ULP errors.
 
-The optional arguments after the repeat count are `thread|subwarp4|subwarp8|warp`,
+The optional arguments after the repeat count are `thread|subwarp4|subwarp8|subwarp16|warp`,
 `fp64|fp32`, and `global|shared`. The default is `thread fp64 global`. The
 cooperative mappings need a block size divisible by 32 and support dynamic
 shared scratch when the workspace fits the default per-block limit. `subwarp8`
-uses four independently masked teams per warp. The experimental `subwarp4`
-mode uses eight teams per warp and accepts FP32 scoring.
+uses four independently masked teams per warp. The experimental `subwarp4` and
+`subwarp16` modes use eight and two teams per warp respectively and require FP32 scoring.
 `fp32` keeps split decisions in FP64 and changes only MI score arithmetic.
 It reports threshold decision changes as diagnostics against the CPU FP64
 reference. FP64 runs require identical retained-pair decisions.
@@ -292,3 +292,39 @@ eight-lane FP32 result on this capture was 1.893 s and 22.40× versus its
 CPU reference. Both GPU modes retained the same 174,843 pairs as the CPU.
 Three measured passes after one warm-up were used for both full runs.
 Eight lanes remains the faster FP32 mapping at 80 observations.
+
+## Sixteen lanes per pair with FP32 scoring
+
+The `subwarp16` mode gives each physical warp two teams of 16 lanes.
+Partition decisions still use FP64 and scoring uses the existing FP32
+arithmetic.
+
+The one-million-pair BRCA100 timings are medians of three passes, including
+setup and transfers. The 256 × 128 launches have the same physical layout.
+The 512 × 128 sixteen-lane launches match the eight-lane reference's 4,096
+pair workers.
+
+| Lanes per pair | Scratch | Blocks × threads | Pair workers | GPU kernel (ms) | GPU wall (ms) |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 8 | Global | 256 × 128 | 4,096 | 20.986 | 31.937 |
+| 16 | Global | 128 × 128 | 1,024 | 26.417 | 37.462 |
+| 16 | Global | 256 × 128 | 2,048 | 26.062 | 38.191 |
+| 16 | Global | 512 × 128 | 4,096 | 24.613 | 37.059 |
+| 16 | Global | 256 × 256 | 4,096 | 26.446 | 37.376 |
+| 16 | Shared | 256 × 128 | 2,048 | 26.106 | 36.583 |
+| 16 | Shared | 512 × 128 | 4,096 | 24.538 | 34.750 |
+| 16 | Shared | 256 × 256 | 4,096 | 26.361 | 37.433 |
+
+All launches retained the same 2,191 pairs as the CPU. The fastest
+sixteen-lane launch used 512 blocks of 128 threads and shared scratch.
+
+```sh
+"$out/apmi_cuda_bench" "$out/brca100-seed1-full.bin" 512 128 262144 3 subwarp16 fp32 shared
+```
+
+On the full 73,743,244-pair BRCA100 resample, the sixteen-lane median
+was 2.144 s including setup and transfers (1.739 s in the kernel).
+The FP64 CPU scorer took 42.270 s on one thread, a 19.72× speedup.
+The earlier eight-lane FP32 run on this capture took 1.893 s, so the
+sixteen-lane run took about 13% longer. Both retained the same 174,843
+pairs as the CPU. These are three measured passes after one warm-up.
