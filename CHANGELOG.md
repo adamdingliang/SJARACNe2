@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.4.1
+
+- Generate network QC reports by default after WDL and CWL reconstruction.
+  Reports include an HTML summary, a summary TSV, and a driver metrics TSV.
+- Add standalone `sjaracne qc` and a `--no-network-qc` workflow option.
+- Simplify native argument parsing and improve CWL output parity checks.
+
 ## v0.4.0
 
 First SJARACNe2 release, following legacy SJARACNe v0.3.0.
