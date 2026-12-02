@@ -211,6 +211,8 @@ int main()
          // and a seven-pair tile leaves one team idle on its second stride.
          {"subwarp8 fp64 global", Mapping::subwarp8, Precision::fp64, Scratch::global, 32, 7},
          {"subwarp8 fp64 shared", Mapping::subwarp8, Precision::fp64, Scratch::shared, 32, 7},
+         {"subwarp8 fp32 global", Mapping::subwarp8, Precision::fp32, Scratch::global, 32, 7},
+         {"subwarp8 fp32 shared", Mapping::subwarp8, Precision::fp32, Scratch::shared, 32, 7},
          {"warp fp64 global", Mapping::warp, Precision::fp64, Scratch::global, 96, 7},
          {"warp fp32 global", Mapping::warp, Precision::fp32, Scratch::global, 96, 7},
          {"warp fp64 shared", Mapping::warp, Precision::fp64, Scratch::shared, 96, 7},
@@ -242,6 +244,8 @@ int main()
          {"warp fp64 shared geometry", Mapping::warp, Precision::fp64, Scratch::shared, 256, 17},
          {"subwarp8 fp64 shared geometry", Mapping::subwarp8, Precision::fp64, Scratch::shared, 128, 17},
          {"subwarp8 fp64 global geometry", Mapping::subwarp8, Precision::fp64, Scratch::global, 256, 17},
+         {"subwarp8 fp32 global geometry", Mapping::subwarp8, Precision::fp32, Scratch::global, 128, 17},
+         {"subwarp8 fp32 shared geometry", Mapping::subwarp8, Precision::fp32, Scratch::shared, 128, 17},
       };
       for (const auto& config : geometryConfigs)
       {

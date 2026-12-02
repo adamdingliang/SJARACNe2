@@ -56,7 +56,7 @@ The optional arguments after the repeat count are `thread|subwarp8|warp`,
 `fp64|fp32`, and `global|shared`. The default is `thread fp64 global`. The
 cooperative mappings need a block size divisible by 32 and support dynamic
 shared scratch when the workspace fits the default per-block limit. `subwarp8`
-uses four independently masked teams per warp and requires FP64.
+uses four independently masked teams per warp.
 `fp32` keeps split decisions in FP64 and changes only MI score arithmetic.
 It reports threshold decision changes as diagnostics against the CPU FP64
 reference. FP64 runs require identical retained-pair decisions.
@@ -199,3 +199,57 @@ The earlier 32-lane run took 9.830 s in FP64 and 3.901 s with FP32 scores on
 the same capture. The eight-lane FP64 run was faster than either in this
 experiment. The comparison covers scoring at 80 observations, and does
 not measure full workflow time or behavior at other sample counts.
+
+## Comparing eight-lane score precision across resamples
+
+The precision validation uses the same BRCA100 TF cohort, full eligible pair
+list, 80% sampling without replacement, and seeds 1 through 100. Both CUDA
+modes use eight lanes per pair and FP64 partition decisions. The candidate
+uses FP32 for leaf scores, accumulation, and final normalization. The
+reference keeps the score in FP64. The standalone CPU benchmark and traced
+unit tests serve as the CPU reference checks.
+
+From the repository root in Ubuntu or WSL2:
+
+```sh
+make -j8 -C tools/apmi_cuda all capture
+make -C tools/apmi_cuda check
+out="$PWD/tools/apmi_cuda/build"
+make -j6 -C SJARACNe BUILDDIR="$out/cpu-native" TARGETDIR="$out/cpu-bin" all
+bash tools/apmi_cuda/precision_sweep.sh "$out/precision-validation" 100
+```
+
+The results directory must be new. The sweep keeps rank captures and
+retained pairs on the Linux filesystem and writes seed-level metrics
+and native replay results to the specified directory. It checks that
+the rank-row and source mapping is stable over seeds. It reconstructs
+the native adjacency inputs with their original source order and
+round-trip weights, and replays K=20 consensus before and after
+dynamic DPI. The paired scorer runs FP64 first on each seed. Its
+kernel timings compare scoring, and its wall times include the
+first-use CUDA context cost for FP64. Neither measures full workflow
+runtime.
+
+### BRCA100 result
+
+The eight-lane kernel passed CPU partition-trace and overflow tests in both
+precisions. On the 100 paired resamples it evaluated 7,374,324,400 pairs per
+precision, with no cutoff changes and identical support counts for all pairs.
+Both modes retained 17,575,939 seed-pair events. FP32 changed 6,260,522,351
+scores, with a maximum absolute error of 1.2620e-6. Median kernel times per
+seed were 2.740 s (FP64) and 1.500 s (FP32), or 1.83× faster for FP32.
+
+| Native comparison | FP64 | FP32 | Edge membership differences |
+| --- | ---: | ---: | ---: |
+| K=20 consensus before DPI | 122,025 | 122,025 | 0 |
+| Network after dynamic DPI | 82,907 | 82,908 | 1 FP32-only |
+
+All pre-DPI weights differed, with a maximum absolute change of 4.6646e-7.
+Both native runs used the identical DPI epsilon of 0.12224231542474487.
+`ILMN_1651365 → ILMN_2099277` had pre-DPI weights 0.1719846993093167
+in FP64 and 0.17198487122853598 in FP32. It survived DPI only in FP32.
+FP32 does not preserve the final FP64 graph, so it remains an experimental
+option and the default is unchanged.
+
+The run wrote per-seed scoring metrics to `paired-scoring.log` and native
+network comparisons to `network/comparison.json` under the results directory.

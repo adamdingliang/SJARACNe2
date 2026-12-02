@@ -2350,6 +2350,39 @@ static void BuildRankCache(const Microarray_Set& data, int maNum,
 }
 
 #ifdef SJARACNE_APMI_BENCH_CAPTURE
+static void captureRankRowMap(const char* path, const Microarray_Set& data,
+                               int controlId, const std::vector<int>& ids,
+                               const std::vector<int>& rankRows)
+{
+   std::ofstream out;
+   out.exceptions(std::ios::failbit | std::ios::badbit);
+   out.open(path);
+   for (std::size_t marker = 0; marker < rankRows.size(); ++marker)
+      if (rankRows[marker] >= 0)
+         out << "rank\t" << rankRows[marker] << '\t'
+             << data.markerset[marker].accnum.substr(1) << '\n';
+
+   const auto writeSource = [&](int marker) {
+      if (rankRows[marker] < 0)
+         throw std::runtime_error("AP-MI capture encountered a source without ranks.");
+      out << "source\t" << rankRows[marker] << '\t'
+          << data.markerset[marker].accnum.substr(1) << '\n';
+   };
+   if (ids.empty())
+   {
+      for (std::size_t marker = 0; marker < rankRows.size(); ++marker)
+         if (static_cast<int>(marker) != controlId && data.markerset[marker].isActive)
+            writeSource(static_cast<int>(marker));
+   }
+   else
+   {
+      for (int marker : ids)
+         if (marker != controlId)
+            writeSource(marker);
+   }
+   out.close();
+}
+
 static void captureRankCache(const char* path, const Microarray_Set& data,
                              int maNum, int nparLimit, double threshold,
                              double noise2, int controlId, const std::vector<int>& ids,
@@ -2593,6 +2626,8 @@ void Microarray_Set::createEdgeMatrix(int maNum, Matrix& matrix, double threshol
    {
       captureRankCache(path, *this, maNum, nparLimit, threshold, noise2, controlId,
                        ids, rankRows, rankCache);
+      if (const char* mapPath = std::getenv("SJARACNE_APMI_CAPTURE_MAP"))
+         captureRankRowMap(mapPath, *this, controlId, ids, rankRows);
       std::exit(EXIT_SUCCESS);
    }
 #endif

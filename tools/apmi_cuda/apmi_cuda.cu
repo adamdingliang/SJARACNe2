@@ -269,11 +269,8 @@ void launchTile(Mapping mapping, int blocks, int threads, std::size_t shared_byt
                 unsigned char* workspace, std::size_t stride, Result* out)
 {
     if (mapping == Mapping::subwarp8) {
-        if constexpr (std::is_same_v<Real, double>)
-            scoreWarpTile<Trace, double, 8><<<blocks, threads, shared_bytes>>>(
-                ranks, n, limit, pairs, count, workspace, stride, out);
-        else
-            throw std::invalid_argument("eight-lane subwarp scoring requires FP64");
+        scoreWarpTile<Trace, Real, 8><<<blocks, threads, shared_bytes>>>(
+            ranks, n, limit, pairs, count, workspace, stride, out);
     } else if (mapping == Mapping::warp) {
         scoreWarpTile<Trace, Real><<<blocks, threads, shared_bytes>>>(
             ranks, n, limit, pairs, count, workspace, stride, out);
@@ -300,8 +297,6 @@ GpuTimings scoreGpu(const std::vector<int>& ranks, int n, int limit,
     const bool shared_scratch = scratch == Scratch::shared;
     if (cooperative && threads % 32 != 0)
         throw std::invalid_argument("warp and subwarp mappings require a block size divisible by 32");
-    if (mapping == Mapping::subwarp8 && precision != Precision::fp64)
-        throw std::invalid_argument("eight-lane subwarp scoring requires FP64");
     if (shared_scratch && !cooperative)
         throw std::invalid_argument("shared scratch requires a warp or subwarp mapping");
     out.resize(pairs.size());
