@@ -230,7 +230,7 @@ __global__ void scoreWarpTile(const int* ranks, int n, int limit, const Pair* pa
                               std::size_t pair_count, unsigned char* workspace,
                               std::size_t workspace_stride, Result* out)
 {
-    static_assert(Width == 8 || Width == warp_detail::warp_width);
+    static_assert(Width == 4 || Width == 8 || Width == warp_detail::warp_width);
     extern __shared__ __align__(16) unsigned char block_workspace[];
     const int warp_lane = threadIdx.x % warp_detail::warp_width;
     const int lane = warp_lane % Width;

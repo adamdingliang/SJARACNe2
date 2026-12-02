@@ -204,9 +204,17 @@ int main()
       const std::vector<int> overflowRanks{1, 2, 3, 4, 5, 6, 1, 4, 5, 2, 3, 6};
       const std::vector<Pair> overflowPairs{{0, 0}, {0, 1}, {0, 1}, {0, 1},
                                             {0, 0}, {0, 1}, {0, 1}, {0, 1}};
+      auto subwarp4OverflowPairs = overflowPairs;
+      // The group that overflows on pair zero must successfully reuse its
+      // scratch on pair eight, then reuse it again in the next tile.
+      subwarp4OverflowPairs.insert(subwarp4OverflowPairs.end(), 4, Pair{0, 1});
       const TestConfig configs[]{
          {"thread fp64 global", Mapping::thread, Precision::fp64, Scratch::global, 3, 7},
          {"thread fp32 global", Mapping::thread, Precision::fp32, Scratch::global, 3, 7},
+         // A tile of 11 pairs lets three of the eight teams take a second
+         // stride. The other teams finish before those collectives execute.
+         {"subwarp4 fp32 global", Mapping::subwarp4, Precision::fp32, Scratch::global, 32, 11},
+         {"subwarp4 fp32 shared", Mapping::subwarp4, Precision::fp32, Scratch::shared, 32, 11},
          // Four teams in one physical warp see different partition trees,
          // and a seven-pair tile leaves one team idle on its second stride.
          {"subwarp8 fp64 global", Mapping::subwarp8, Precision::fp64, Scratch::global, 32, 7},
@@ -222,12 +230,22 @@ int main()
       {
          TestStats stats;
          for (int n : {1, 2, 3, 31, 32, 33, 80, 127, 1000})
+         {
+            // Eight 1,000-observation workspaces exceed the 48 KiB shared cap.
+            if (n == 1000 && config.mapping == Mapping::subwarp4 && config.scratch == Scratch::shared)
+               continue;
             checkPairs(rankFixtures(n), n, 40, reusePairs, config, stats);
+         }
+         if (config.mapping == Mapping::subwarp4)
+            for (int n : {4, 5})
+               checkPairs(rankFixtures(n), n, 40, reusePairs, config, stats);
          if (config.mapping == Mapping::subwarp8)
             for (int n : {7, 8, 9})
                checkPairs(rankFixtures(n), n, 40, reusePairs, config, stats);
          checkPairs(exactSplitBoundaryRanks(), 120, 40, {{0, 1}, {1, 0}}, config, stats);
-         checkPairs(overflowRanks, 6, 1, overflowPairs, config, stats);
+         checkPairs(overflowRanks, 6, 1,
+                    config.mapping == Mapping::subwarp4 ? subwarp4OverflowPairs : overflowPairs,
+                    config, stats);
          if (stats.overflows != 2)
             throw std::runtime_error(std::string(config.name) + ": expected two overflows");
          std::cout << config.name << ": " << stats.compared
@@ -246,6 +264,9 @@ int main()
          {"subwarp8 fp64 global geometry", Mapping::subwarp8, Precision::fp64, Scratch::global, 256, 17},
          {"subwarp8 fp32 global geometry", Mapping::subwarp8, Precision::fp32, Scratch::global, 128, 17},
          {"subwarp8 fp32 shared geometry", Mapping::subwarp8, Precision::fp32, Scratch::shared, 128, 17},
+         {"subwarp4 fp32 shared geometry", Mapping::subwarp4, Precision::fp32, Scratch::shared, 64, 17},
+         {"subwarp4 fp32 global geometry", Mapping::subwarp4, Precision::fp32, Scratch::global, 128, 17},
+         {"subwarp4 fp32 global geometry", Mapping::subwarp4, Precision::fp32, Scratch::global, 256, 17},
       };
       for (const auto& config : geometryConfigs)
       {

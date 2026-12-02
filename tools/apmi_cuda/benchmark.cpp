@@ -70,17 +70,20 @@ Mapping parseMapping(const std::string& value)
 {
     if (value == "thread")
         return Mapping::thread;
+    if (value == "subwarp4")
+        return Mapping::subwarp4;
     if (value == "subwarp8")
         return Mapping::subwarp8;
     if (value == "warp")
         return Mapping::warp;
-    throw std::runtime_error("Expected thread|subwarp8|warp.");
+    throw std::runtime_error("Expected thread|subwarp4|subwarp8|warp.");
 }
 
 const char* mappingName(Mapping mapping)
 {
     switch (mapping) {
     case Mapping::thread: return "thread";
+    case Mapping::subwarp4: return "subwarp4";
     case Mapping::subwarp8: return "subwarp8";
     case Mapping::warp: return "warp";
     }
@@ -220,7 +223,7 @@ int main(int argc, char** argv)
 {
     if (argc < 4 || argc > 9) {
         std::cerr << "usage: apmi_cuda_bench CAPTURE BLOCKS THREADS [TILE_PAIRS=262144] [REPEATS=3]"
-                     " [thread|subwarp8|warp] [fp64|fp32] [global|shared]\n";
+                     " [thread|subwarp4|subwarp8|warp] [fp64|fp32] [global|shared]\n";
         return 2;
     }
     try {
@@ -236,6 +239,8 @@ int main(int argc, char** argv)
         if ((precision != "fp64" && precision != "fp32") ||
             (scratch != "global" && scratch != "shared"))
             throw std::runtime_error("Expected fp64|fp32 and global|shared.");
+        if (mapping == Mapping::subwarp4 && precision != "fp32")
+            throw std::runtime_error("subwarp4 requires FP32 scoring.");
         const auto capture = loadCapture(argv[1]);
         run(capture, blocks, threads, static_cast<std::size_t>(tile), repeats,
             mapping,
