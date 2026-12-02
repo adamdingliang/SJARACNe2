@@ -52,6 +52,18 @@ void checkParameter(Parameter &p)
    if (p.infile == "")
       throw std::string("No input file specified!");
 
+   if (p.cudaMi)
+   {
+#ifdef SJARACNE_ENABLE_CUDA
+      if (!p.controlId.empty() || !p.adjfile.empty() || !p.consensusInputs.empty())
+         throw std::string("Option '--mi-backend cuda' requires unconditional MI estimation "
+                           "without adjacency replay or consensus input.");
+#else
+      throw std::string("CUDA is unavailable in this build. Run 'make -C SJARACNe cuda' "
+                        "and use 'sjaracne-cuda.exe'.");
+#endif
+   }
+
    // Recurrence belongs to graph aggregation, not per-resample inference.
    // Its default may remain present in Parameter without selecting that mode;
    // only an explicitly supplied cutoff requires a consensus manifest.

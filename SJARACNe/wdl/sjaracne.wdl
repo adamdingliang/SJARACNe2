@@ -83,6 +83,9 @@ workflow SJARACNe {
         # Omitted current order is consensus-first; legacy requires dpi-first.
         String? consensus_order
 
+        # Native AP-MI backend for the seeded inference tasks.
+        String mi_backend = "cpu"
+
         # Per-task scheduling requests, not the backend's total memory budget.
         # The CLI's --jobs/--memory configure Sprocket separately, not WDL inputs.
         # On the trusted local host backend these are not hard process RAM limits.
@@ -125,6 +128,7 @@ workflow SJARACNe {
         probe_file = probe_file,
         aracne_config_dir = aracne_config_dir,
         options = options,
+        mi_backend = mi_backend,
         task_memory = prepare_memory,
     }
 
@@ -211,6 +215,7 @@ task prepare_inputs {
         Directory? aracne_config_dir
         WorkflowOptions options
         String task_memory = "2 GiB"
+        String mi_backend = "cpu"
     }
 
     # Pass data via a localized JSON file, not shell-expanded user arguments.
@@ -219,6 +224,7 @@ task prepare_inputs {
         probe_file: probe_file,
         aracne_config_dir: aracne_config_dir,
         parameters: options,
+        mi_backend: mi_backend,
     })
 
     command <<<

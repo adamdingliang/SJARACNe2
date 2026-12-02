@@ -17,10 +17,13 @@
 #include "apmi_null_model.h"
 #include "consensus.h"
 #include "matrix.h"
+#ifdef SJARACNE_ENABLE_CUDA
+#include "../../tools/apmi_cuda/apmi_cuda.h"
+#endif
 
 //------------------------------------------------------------------------------------
 
-const int NUM_OPTIONS = 31;
+const int NUM_OPTIONS = 33;
 
 const char *option[NUM_OPTIONS] =
 {
@@ -53,6 +56,8 @@ const char *option[NUM_OPTIONS] =
 "                   factors in the input dataset, default: NONE [***]",
 "-M pchip           Opt in to the bundled experimental AP-MI PCHIP cutoff;\n"
 "                   requires -N 40, m=50..10000 and p=1e-7..0.05; no tail flag",
+"--mi-backend <cpu|cuda> AP-MI backend, default: cpu; cuda requires the optional build",
+"--cuda-check       Report the CUDA device for the optional build and exit",
 "-N <npar_limit>    Maximum allowed value of npar, default: 20",
 "-S <Seed>	    Initial seed for random number generator, default: 1",
 "-n <level>         Array measurement noise level, default: 0",
@@ -232,6 +237,13 @@ Parameter parseParameter(int argc, char *argv[])
                // epsilon=1 and rejects dynamic DPI for raw resample output.
                p.rawMi = true;
             }
+            else if (name == "mi-backend")
+            {
+               const std::string value = inlineValue ? longArgument.substr(equal + 1) : takeValue();
+               if (value != "cpu" && value != "cuda")
+                  throw std::string("Option '--mi-backend' requires 'cpu' or 'cuda'.");
+               p.cudaMi = value == "cuda";
+            }
             else if (name == "consensus-inputs")
             {
                p.consensusInputs = inlineValue ? longArgument.substr(equal + 1) : takeValue();
@@ -319,6 +331,8 @@ Parameter parseParameter(int argc, char *argv[])
    {
       const std::string remaining = argv[argument];
       const std::string name = remaining.substr(0, remaining.find('='));
+      if (name == "--mi-backend")
+         throw std::string("Option '--mi-backend' cannot follow positional arguments or '--'.");
       if (name == "--dynamic-dpi" || name == "--dpi-href" ||
           name == "--dpi-slope" || name == "--dpi-max" || name == "--dpi-offset" ||
           name == "--raw-mi" || name == "--consensus-inputs" || name == "--min-recurrence")
@@ -396,6 +410,13 @@ void findEstimatorMatchedThreshold(int n, Parameter& p)
 void runStandard(int argc, char *argv[])
 {
    Parameter p = parseParameter(argc, argv);
+#ifdef SJARACNE_ENABLE_CUDA
+   if (p.cudaMi)
+   {
+      const std::string device = apmi_cuda::cudaDeviceDescription();
+      std::cout << "[MI] CUDA device: " << device << std::endl;
+   }
+#endif
    std::srand(p.seed);
    // Reject existing-file aliases for explicit outputs before processing.
    // The consensus builder adds manifest raw inputs to this check; the final
@@ -645,7 +666,7 @@ void runStandard(int argc, char *argv[])
       data.addNoise();
 
       data.createEdgeMatrix(nsample, matrix, p.threshold, controlId, p.correction,
-                            p.nparLimit, ids, arrays);
+                            p.nparLimit, ids, arrays, p.cudaMi);
    }
 
    bool dpiApplied = false;
@@ -746,6 +767,18 @@ int main(int argc, char *argv[])
 
    try
    {
+      if (std::string(argv[1]) == "--cuda-check")
+      {
+         if (argc != 2)
+            throw std::string("Option '--cuda-check' must be used on its own.");
+#ifdef SJARACNE_ENABLE_CUDA
+         std::cout << apmi_cuda::cudaDeviceDescription() << std::endl;
+         return 0;
+#else
+         throw std::string("CUDA is unavailable in this build. Run 'make -C SJARACNe cuda' "
+                           "and use 'sjaracne-cuda.exe'.");
+#endif
+      }
       runStandard(argc, argv);
    }
    catch (const std::string& s)

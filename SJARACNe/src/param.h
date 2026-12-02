@@ -48,6 +48,7 @@ struct Parameter
    // Canonical resample output for later consensus: above-cutoff MI, no DPI,
    // 17-digit weights and an explicit row for every matched -s source.
    bool rawMi;
+   bool cudaMi;
    bool minRecurrenceSpecified; // distinguish explicit --min-recurrence from its default
    int minRecurrence;           // inclusive distinct-input support K; native default 20
    std::size_t consensusRuns;   // validated manifest input count B
@@ -73,7 +74,7 @@ struct Parameter
         samplingSize(0), thresholdSpecified(false), epsSpecified(false),
         dynamicDpi(false), dynamicDpiParametersSpecified(false), dpiHref(479),
         dpiSlope(0.05), dpiMax(0.30), dpiOffset(0.0), dpiActualH(0),
-        rawMi(false), minRecurrenceSpecified(false), minRecurrence(20),
+        rawMi(false), cudaMi(false), minRecurrenceSpecified(false), minRecurrence(20),
         consensusRuns(0), consensusUnionEdges(0), consensusCandidateEdges(0),
         consensusInputs(""),
         verbose("off"), infile(""), outfile(""), adjfile(""),

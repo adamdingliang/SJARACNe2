@@ -21,6 +21,8 @@ from ..workflow_options import OPTION_NAMES, integer, resolve_options
 
 PACKAGE = Path(__file__).resolve().parents[1]
 SCHEMA = "sjaracne-wdl-parameters-v3"
+CUDA_DEVICE_PREFIX = "[MI] CUDA device: "
+CUDA_CONFIGURATION = {"lanes_per_pair": 8, "score_precision": "fp32", "split_precision": "fp64"}
 
 
 def sha256(path):
@@ -115,12 +117,46 @@ def normalize_lf(source, destination):
         output.write(pending.replace(b"\r", b"\n"))
 
 
-def runtime_fingerprint(config_dir=None):
+def validate_mi_backend(backend, parameters):
+    """Validate the MI backend independently of the scientific settings."""
+    if backend not in ("cpu", "cuda"):
+        raise ValueError("mi_backend must be cpu or cuda")
+    if backend == "cuda" and (parameters["profile"] != "current" or
+                              parameters["consensus_order"] != "consensus-first"):
+        raise ValueError("CUDA requires the current consensus-first workflow")
+    return backend
+
+
+def cuda_executable():
+    """Locate the explicit CUDA build alongside the standard executable."""
+    if sys.platform != "linux":
+        raise ValueError("The CUDA workflow requires Linux or Ubuntu under WSL")
+    binary = PACKAGE / "bin/sjaracne-cuda.exe"
+    if not binary.is_file() or not os.access(str(binary), os.X_OK):
+        raise ValueError("CUDA executable is missing. Run make -C SJARACNe cuda in the installed source checkout.")
+    return binary
+
+
+def check_cuda():
+    """Probe the compiled CUDA executable and return its visible device description."""
+    result = subprocess.run([str(cuda_executable()), "--cuda-check"],
+                            capture_output=True, text=True, check=False)
+    if result.returncode:
+        detail = result.stderr.strip() or result.stdout.strip()
+        raise ValueError("CUDA preflight failed: " + (detail or "device probe exited with status " + str(result.returncode)))
+    lines = result.stdout.strip().splitlines()
+    if len(lines) != 1:
+        raise ValueError("CUDA preflight did not report a device description")
+    return lines[0]
+
+
+def runtime_fingerprint(config_dir=None, mi_backend="cpu"):
     """Fingerprint package code, native inference and selected calibration files.
 
     Args:
         config_dir (str or Path, optional): Native configuration directory.
             Defaults to the installed package's configuration directory.
+        mi_backend (str): Validated inference backend, CPU or CUDA.
 
     Returns:
         dict: Hashes of package-root/bin Python sources, the native executable,
@@ -136,12 +172,15 @@ def runtime_fingerprint(config_dir=None):
         raise ValueError("Build the native executable in this installed SJARACNe package first")
     config = Path(config_dir) if config_dir is not None else PACKAGE / "config"
     paths = list(PACKAGE.glob("*.py")) + list((PACKAGE / "bin").glob("*.py"))
-    return {
+    fingerprint = {
         "python_runtime": {str(path.relative_to(PACKAGE)): sha256(path) for path in sorted(paths)},
         "native_sha256": sha256(binary),
         "config_sha256": {"config_threshold.txt": sha256(config / "config_threshold.txt")},
         "pchip_data_sha256": sha256(PACKAGE / "config/apmi_pchip.json"),
     }
+    if mi_backend == "cuda":
+        fingerprint["native_cuda_sha256"] = sha256(cuda_executable())
+    return fingerprint
 
 
 def prepare(request):
@@ -167,13 +206,14 @@ def prepare(request):
     parameters = validate_parameters(request["parameters"], observations)
     if "bootstrap_num" in request and integer(request["bootstrap_num"], "bootstrap_num") != parameters["bootstrap_num"]:
         raise ValueError("Scatter bootstrap_num differs from the scientific settings")
-    fingerprint = runtime_fingerprint(request.get("aracne_config_dir"))
+    mi_backend = validate_mi_backend(request.get("mi_backend", "cpu"), parameters)
+    fingerprint = runtime_fingerprint(request.get("aracne_config_dir"), mi_backend)
     validate_inputs(str(expression), str(hubs), "hub_overlap_validation.txt")
     normalize_lf(expression, "expression.exp")
     normalize_lf(hubs, "hubs.txt")
     write_json("parameters.json", {
         "schema": SCHEMA, "parameters": parameters, "observation_count": observations,
-        "runtime": fingerprint,
+        "runtime": fingerprint, "mi_backend": mi_backend,
         "input_sha256": {"exp_file": sha256("expression.exp"), "probe_file": sha256("hubs.txt")},
         "original_input_sha256": {"exp_file": sha256(expression), "probe_file": sha256(hubs)},
     })
@@ -196,7 +236,8 @@ def checked_settings(request):
     settings = read_json(request["settings"])
     if settings.get("schema") != SCHEMA:
         raise ValueError("Unsupported prepared parameter schema")
-    if settings["runtime"] != runtime_fingerprint(request.get("aracne_config_dir")):
+    mi_backend = validate_mi_backend(settings.get("mi_backend", "cpu"), settings["parameters"])
+    if settings["runtime"] != runtime_fingerprint(request.get("aracne_config_dir"), mi_backend):
         raise ValueError("SJARACNe runtime/configuration differs from the preflight task")
     for key in ("exp_file", "probe_file"):
         if key in request and sha256(request[key]) != settings["input_sha256"][key]:
@@ -219,7 +260,7 @@ def adjacency_name(seed):
     return "TF_run_{:03d}.adj".format(integer(seed, "seed"))
 
 
-def native_command(request, parameters):
+def native_command(request, parameters, mi_backend="cpu"):
     """Build literal native argv from resolved options and a bounded seed.
 
     The same hub file supplies reconstruction sources (``-s``) and regulator
@@ -230,6 +271,7 @@ def native_command(request, parameters):
     Args:
         request (dict): Staged input paths, ``seed`` and optional native config.
         parameters (dict): Scientific options resolved during preflight.
+        mi_backend (str): Inference backend bound to the prepared settings.
 
     Returns:
         list: Native executable and arguments for one reconstruction.
@@ -239,10 +281,14 @@ def native_command(request, parameters):
     """
     seed = integer(request["seed"], "seed", maximum=parameters["bootstrap_num"])
     config = request.get("aracne_config_dir") or str(PACKAGE / "config")
-    command = [str(PACKAGE / "bin/sjaracne.exe"),
+    mi_backend = validate_mi_backend(mi_backend, parameters)
+    binary = cuda_executable() if mi_backend == "cuda" else PACKAGE / "bin/sjaracne.exe"
+    command = [str(binary),
                "-i", request["exp_file"], "-l", request["probe_file"], "-s", request["probe_file"],
                "-p", str(parameters["p_value_bootstrap"]), "-a", "adaptive_partitioning", "-H", config,
                "-N", str(parameters["depth"]), "-o", adjacency_name(seed), "-S", str(seed)]
+    if mi_backend == "cuda":
+        command += ["--mi-backend", "cuda"]
     if parameters["sampling_method"] == "with-replacement":
         command += ["-r", "1"]
     else:
@@ -282,22 +328,33 @@ def infer(request):
         RuntimeError: Native inference returns a nonzero exit status.
     """
     settings = checked_settings(request)
-    command = native_command(request, settings["parameters"])
+    mi_backend = settings.get("mi_backend", "cpu")
+    command = native_command(request, settings["parameters"], mi_backend)
     output = Path(adjacency_name(request["seed"]))
     if output.exists():
         raise ValueError("Refusing to overwrite an adjacency file: " + str(output))
-    with Path("native.stdout.txt").open("x") as stdout, Path("native.stderr.txt").open("x") as stderr:
+    stdout_path = Path("native.stdout.txt")
+    with stdout_path.open("x") as stdout, Path("native.stderr.txt").open("x") as stderr:
         result = subprocess.run(command, stdout=stdout, stderr=stderr, check=False)
     provenance = {"seed": request["seed"], "argv": command, "returncode": result.returncode,
                   "runtime": settings["runtime"], "input_sha256": settings["input_sha256"],
-                  "prepared_settings_sha256": sha256(request["settings"])}
-    if result.returncode == 0:
+                  "prepared_settings_sha256": sha256(request["settings"]), "mi_backend": mi_backend}
+    if mi_backend == "cuda":
+        with stdout_path.open(encoding="utf-8", errors="replace") as stdout:
+            devices = [line[len(CUDA_DEVICE_PREFIX):].strip() for line in stdout if line.startswith(CUDA_DEVICE_PREFIX)]
+        if len(devices) == 1 and devices[0]:
+            provenance.update(cuda_device=devices[0], cuda_configuration=CUDA_CONFIGURATION)
+        elif result.returncode == 0:
+            provenance["error"] = "CUDA inference did not report its device"
+    if result.returncode == 0 and "error" not in provenance:
         provenance["adjacency_sha256"] = sha256(output)
         provenance["adjacency_size_bytes"] = output.stat().st_size
     write_json("run_provenance.json", provenance)
     if result.returncode:
         print(Path("native.stderr.txt").read_text(), file=sys.stderr)
         raise RuntimeError("Native inference failed; see native.stdout.txt/native.stderr.txt")
+    if "error" in provenance:
+        raise RuntimeError(provenance["error"])
 
 
 def consensus(request):
@@ -328,6 +385,7 @@ def consensus(request):
         raise ValueError("verify_raw_hashes must be a Boolean")
     settings = checked_settings(request)
     parameters = settings["parameters"]
+    mi_backend = settings.get("mi_backend", "cpu")
     adjacencies, provenance_files = request["adjacencies"], request["run_provenance"]
     n = parameters["bootstrap_num"]
     settings_sha256 = sha256(request["settings"])
@@ -346,10 +404,15 @@ def consensus(request):
                 or provenance.get("returncode") != 0 or provenance.get("runtime") != settings["runtime"]
                 or provenance.get("input_sha256") != settings["input_sha256"]
                 or provenance.get("prepared_settings_sha256") != settings_sha256
+                or provenance.get("mi_backend", "cpu") != mi_backend
                 or not isinstance(digest, str) or len(digest) != 64
                 or any(character not in "0123456789abcdef" for character in digest)
                 or not path.is_file()):
             raise ValueError("Mismatched adjacency/provenance for seed {}".format(seed))
+        if mi_backend == "cuda" and (not isinstance(provenance.get("cuda_device"), str)
+                                      or not provenance["cuda_device"].strip()
+                                      or provenance.get("cuda_configuration") != CUDA_CONFIGURATION):
+            raise ValueError("Missing or inconsistent CUDA provenance for seed {}".format(seed))
         info = path.stat()
         # Older producer receipts omitted the size. Keep them compatible while
         # enforcing the cheap byte-count check whenever a producer supplies it.
@@ -363,6 +426,8 @@ def consensus(request):
         validated_adjacencies.append({"seed": seed, "sha256": digest,
                                       "content_verified": verify_raw_hashes,
                                       "size_bytes": info.st_size})
+        if mi_backend == "cuda":
+            validated_adjacencies[-1]["cuda_device"] = provenance["cuda_device"]
     def check_raw_unchanged():
         # This catches ordinary replacement/truncation, not same-metadata
         # content changes; only opt-in SHA verification checks file contents.
@@ -373,7 +438,7 @@ def consensus(request):
     check_raw_unchanged()
     module = importlib.import_module("SJARACNe.bin.create_consensus_network")
     native_order = parameters["consensus_order"] == "consensus-first"
-    provenance = {"schema": "sjaracne-consensus-v1", "runtime": settings["runtime"],
+    provenance = {"schema": "sjaracne-consensus-v1", "runtime": settings["runtime"], "mi_backend": mi_backend,
                   "parameters": parameters, "prepared_settings_sha256": settings_sha256,
                   "input_sha256": settings["input_sha256"],
                   "adjacencies": validated_adjacencies, "returncode": 0,

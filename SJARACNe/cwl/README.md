@@ -8,6 +8,14 @@ resolves the scientific profile and selects a document by `--consensus-order`.
 | [`consensus_before_dpi.cwl`](consensus_before_dpi.cwl) | Resample and estimate MI -> consensus -> DPI | Default for `--engine cwl` |
 | [`dpi_before_consensus.cwl`](dpi_before_consensus.cwl) | Resample and estimate MI -> per-resample DPI -> consensus | Explicit `dpi-first` or `legacy` |
 
+For CUDA on Linux or WSL, build the optional executable with
+`make -C SJARACNe cuda` and use `sjaracne local --engine cwl --mi-backend cuda`
+with the usual input and output arguments. The CLI schedules one resample
+at a time. For a direct `cwltool` run of `consensus_before_dpi.cwl`, set
+`mi_backend: cuda` in the job file and use serial scheduling. To select a
+GPU via `CUDA_VISIBLE_DEVICES`, pass
+`--preserve-environment CUDA_VISIBLE_DEVICES` to `cwltool`.
+
 `dpi-first` changes processing order only. The `legacy` profile also restores
 historical sampling, MI thresholds and probability consensus; see the
 [compatibility guide](../../docs/BACKWARD_COMPATIBILITY.md).

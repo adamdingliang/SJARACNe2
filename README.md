@@ -216,6 +216,35 @@ sjaracne local --network-type TF -pb 0.002 --fixed-dpi \
 Run `sjaracne local --help` for all options. The [workflow guide](SJARACNe/wdl/README.md)
 covers tolerance formulas, verification options and task resources.
 
+### Optional CUDA inference
+
+From an Ubuntu/Linux or WSL source checkout with `nvcc` on PATH and a
+compatible NVIDIA driver, build the CUDA executable after the usual install.
+The default CUDA architecture is `86`, which covers the RTX 3060. Set
+`CUDA_ARCH` on the Make command for a different supported compute capability.
+
+```bash
+uv sync --locked
+make -C SJARACNe cuda
+SJARACNe/bin/sjaracne-cuda.exe --cuda-check
+
+uv run --locked --no-sync sjaracne local --network-type TF --mi-backend cuda \
+  -e tests/inputs/BRCA100.exp -g tests/inputs/BRCA100_TF.txt \
+  -o results/brca100_tf_cuda
+```
+
+CPU is the default MI backend. CUDA uses eight lanes per pair, FP32 MI
+scoring and FP64 partition decisions. It uses the same seeded sampling,
+rank construction and MI cutoff as CPU. Small score differences can change
+cutoff or DPI decisions. The CUDA workflow supports the current
+consensus-first profile and runs one resample at a time on the selected GPU.
+Consensus, DPI and QC run on the CPU. A CUDA request fails if the executable
+or device is unavailable.
+
+For local consensus-first CWL, install the CWL extra and add `--engine cwl`
+to the CUDA invocation. The CLI also serializes the CWL resample tasks.
+See [direct WDL scheduling](SJARACNe/wdl/README.md) for saved Sprocket jobs.
+
 ### Backward compatibility
 
 Use the explicit legacy profile for the pre-sampling scientific settings,

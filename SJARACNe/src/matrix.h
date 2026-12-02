@@ -16,7 +16,6 @@
 typedef std::map<int, int> Transfac;
 
 class Microarray_Set;
-class AdaptivePartitionWorkspace;
 
 //------------------------------------------------------------------------------------
 // Sparse adjacency rows store outgoing edges for each reconstructed source.
@@ -229,22 +228,13 @@ private:
    mutable std::unordered_map<std::string, int> accessionIds;
    mutable bool accessionIdsCurrent;
 
-   double calculateMI(int maNum, int probeId1, int probeId2, double threshold,
-                      double noise2, int nparLimit,
-                      const std::vector<int>& rankCache,
-                      const std::vector<int>& rankRows,
-                      AdaptivePartitionWorkspace& workspace) const;
-   void computeOneRow(int maNum, Matrix& matrix, double threshold, int row_idx,
-                      int numMarkers, int controlId, bool half_matrix,
-                      bool symmetric, double noise2, int nparLimit,
-                      const std::vector<int>& rankCache,
-                      const std::vector<int>& rankRows,
-                      AdaptivePartitionWorkspace& workspace) const;
+   double finalizeMI(double mi, int pairMaxNpar, int maNum, int probeId1, int probeId2,
+                     double threshold, double noise2) const;
 
 public:
    void createEdgeMatrix(int maNum, Matrix& matrix, double threshold, int controlId,
                          double noise2, int nparLimit, const std::vector<int>& ids,
-                         const std::vector<int> *arrays) const;
+                         const std::vector<int> *arrays, bool useCuda = false) const;
 };
 
 #endif

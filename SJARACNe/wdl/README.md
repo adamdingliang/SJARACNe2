@@ -202,6 +202,11 @@ preparation, 4 GiB per reconstruction and 8 GiB for consensus, adjustable with
 scheduling reservations, not measured peaks or hard limits.
 
 The direct-WDL configuration uses two CPUs/two scatter slots and 16 GiB.
+For CUDA, build the optional executable with `make -C SJARACNe cuda` and
+set `SJARACNe.mi_backend` to `cuda` in the WDL job inputs. Use a local
+backend configuration with `[run.workflow.scatter]` set to
+`concurrency = 1` for a single GPU. The CLI generates this setting
+automatically for `--mi-backend cuda` on the trusted local backend.
 `--sprocket-config` selects a trusted custom backend configuration, which owns
 concurrency and the overall budget; do not combine it with `--jobs` or `--serial`.
 Per-task memory requests still enter WDL.

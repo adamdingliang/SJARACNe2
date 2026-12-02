@@ -3,6 +3,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <string>
 #include <vector>
 
 namespace apmi_cuda {
@@ -22,6 +24,25 @@ struct Result {
     int peak;
     Status status;
     std::uint64_t trace;
+};
+
+// Verifies that the active CUDA device can load the production scorer.
+std::string cudaDeviceDescription();
+
+// One instance per resample. Rank rows and scratch stay on the device while
+// the caller submits bounded tiles of pair IDs in adjacency order.
+class CudaResampleScorer {
+public:
+    static constexpr std::size_t tilePairs = 262144;
+
+    CudaResampleScorer(const std::vector<int>& ranks, int n, int limit);
+    ~CudaResampleScorer();
+
+    void score(const std::vector<Pair>& pairs, std::vector<Result>& out);
+
+private:
+    class State;
+    std::unique_ptr<State> state;
 };
 
 struct GpuTimings {

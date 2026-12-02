@@ -112,6 +112,7 @@ setup(
             "wdl/*.wdl", "wdl/*.md", "wdl/*.toml",
         ],
     },
+    exclude_package_data={"SJARACNe": ["bin/sjaracne-cuda.exe"]},
     distclass=NativeDistribution,
     cmdclass={
         'build': Build,

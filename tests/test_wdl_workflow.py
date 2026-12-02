@@ -305,11 +305,13 @@ class TestWdlTaskBoundaries(unittest.TestCase):
         hubs.write_bytes(b"A\r\nB\r\nA\r\nMISSING\r\n")
         return expression, hubs
 
-    def prepare(self, root, options=None):
+    def prepare(self, root, options=None, mi_backend="cpu"):
         expression, hubs = self.inputs(root)
         request = {"exp_file": str(expression), "probe_file": str(hubs),
-                   "parameters": {"network_type": "TF", **(options or {})}}
+                   "parameters": {"network_type": "TF", **(options or {})}, "mi_backend": mi_backend}
         fingerprint = {"native_sha256": "frozen-binary", "python_runtime": {"module.py": "frozen"}}
+        if mi_backend == "cuda":
+            fingerprint["native_cuda_sha256"] = "frozen-cuda-binary"
         with mock.patch.object(WDL, "runtime_fingerprint", return_value=fingerprint):
             WDL.prepare(request)
         return request, fingerprint
@@ -418,6 +420,46 @@ class TestWdlTaskBoundaries(unittest.TestCase):
             self.assertEqual(provenance["returncode"], 7)
             self.assertNotIn("adjacency_sha256", provenance)
             self.assertFalse(Path("TF_run_001.adj").exists())
+
+    def test_cuda_infer_uses_the_prepared_backend_and_records_the_actual_device(self):
+        with work_directory() as root:
+            _, fingerprint = self.prepare(root, mi_backend="cuda")
+            request = {"settings": str(root / "parameters.json"), "seed": 1,
+                       "exp_file": str(root / "expression.exp"), "probe_file": str(root / "hubs.txt")}
+            executable = WDL.PACKAGE / "bin/sjaracne-cuda.exe"
+
+            def native(command, stdout, stderr, check):
+                self.assertEqual(command[0], str(executable))
+                self.assertEqual(command[command.index("--mi-backend") + 1], "cuda")
+                self.assertIn("--raw-mi", command)
+                stdout.write(WDL.CUDA_DEVICE_PREFIX + "NVIDIA test GPU\n")
+                Path(command[command.index("-o") + 1]).write_bytes(b"> parameters\nA\tB\t0.5\n")
+                return SimpleNamespace(returncode=0)
+
+            with mock.patch.object(WDL, "runtime_fingerprint", return_value=fingerprint), \
+                    mock.patch.object(WDL, "cuda_executable", return_value=executable), \
+                    mock.patch.object(WDL.subprocess, "run", side_effect=native) as launch:
+                WDL.infer(request)
+                launch.assert_called_once()
+            provenance = WDL.read_json("run_provenance.json")
+            self.assertEqual(provenance["mi_backend"], "cuda")
+            self.assertEqual(provenance["cuda_device"], "NVIDIA test GPU")
+            self.assertEqual(provenance["cuda_configuration"], WDL.CUDA_CONFIGURATION)
+            self.assertEqual(provenance["runtime"], fingerprint)
+            self.assertEqual(provenance["adjacency_sha256"], WDL.sha256("TF_run_001.adj"))
+
+    def test_cuda_infer_rejects_a_success_without_device_provenance(self):
+        with work_directory() as root:
+            _, fingerprint = self.prepare(root, mi_backend="cuda")
+            request = {"settings": str(root / "parameters.json"), "seed": 1,
+                       "exp_file": str(root / "expression.exp"), "probe_file": str(root / "hubs.txt")}
+            executable = WDL.PACKAGE / "bin/sjaracne-cuda.exe"
+            with mock.patch.object(WDL, "runtime_fingerprint", return_value=fingerprint), \
+                    mock.patch.object(WDL, "cuda_executable", return_value=executable), \
+                    mock.patch.object(WDL.subprocess, "run", return_value=SimpleNamespace(returncode=0)):
+                with self.assertRaisesRegex(RuntimeError, "did not report its device"):
+                    WDL.infer(request)
+            self.assertNotIn("adjacency_sha256", WDL.read_json("run_provenance.json"))
 
     def consensus_fixture(self, root, legacy=False):
         options = {"bootstrap_num": 2, "consensus_order": "dpi-first", **({"p_value_consensus": 0.01} if legacy else {"min_recurrence": 1})}

@@ -24,6 +24,10 @@ inputs:
   aracne_config_dir: Directory
   scientific_options: Any
   bootstrap_num: int
+  mi_backend:
+    type: string
+    default: cpu
+    doc: Native AP-MI scoring backend for each resample, cpu or cuda
   verify_raw_hashes:
     type: boolean
     default: false
@@ -64,6 +68,7 @@ steps:
       aracne_config_dir: aracne_config_dir
       scientific_options: scientific_options
       bootstrap_num: bootstrap_num
+      mi_backend: mi_backend
     out: [expression, hubs, parameters, validation_report]
   # Stable seeds 1..bootstrap_num identify independent resample jobs.
   create_resample_seeds:

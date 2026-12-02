@@ -17,6 +17,10 @@
 namespace apmi_cuda {
 namespace {
 
+constexpr int resampleBlocks = 256;
+constexpr int resampleThreads = 128;
+constexpr int resampleLanes = 8;
+
 // This is the production CPU partition loop with vector storage replaced by
 // views into one private scratch slot. Preserve its stable packing and the
 // order in which the LIFO stack and leaf MI contributions are visited.
@@ -234,21 +238,12 @@ double timeCuda(const Event& start, const Event& end, Operation operation)
     return milliseconds;
 }
 
-void validateInputs(const std::vector<int>& ranks, int n, int limit, const std::vector<Pair>& pairs,
-                    int blocks, int threads, std::size_t tile_pairs)
+std::size_t validateRanks(const std::vector<int>& ranks, int n, int limit)
 {
     if (n <= 0 || n > std::numeric_limits<int>::max() / 2 ||
         limit <= 0 || limit > std::numeric_limits<int>::max() / 4 ||
         ranks.empty() || ranks.size() % n != 0)
         throw std::invalid_argument("invalid CUDA AP-MI rank or workspace dimensions");
-    if (blocks <= 0 || threads <= 0 || tile_pairs == 0)
-        throw std::invalid_argument("CUDA AP-MI launch and tile sizes must be positive");
-    const std::size_t rows = ranks.size() / n;
-    for (const auto pair : pairs) {
-        if (pair.x >= rows || pair.y >= rows)
-            throw std::invalid_argument("CUDA AP-MI pair index exceeds the rank row count");
-    }
-
     // The estimator assumes ordinal ranks. Repeated ranks may otherwise keep
     // producing a single unsplittable child without growing the live stack.
     std::vector<unsigned char> seen(n);
@@ -261,6 +256,22 @@ void validateInputs(const std::vector<int>& ranks, int n, int limit, const std::
             seen[rank - 1] = 1;
         }
     }
+    return ranks.size() / n;
+}
+
+void validatePairs(const std::vector<Pair>& pairs, std::size_t rows)
+{
+    for (const auto pair : pairs) {
+        if (pair.x >= rows || pair.y >= rows)
+            throw std::invalid_argument("CUDA AP-MI pair index exceeds the rank row count");
+    }
+}
+
+std::size_t scratchStride(int n, int limit)
+{
+    const auto ints = checkedAdd(checkedAdd(checkedMultiply(6, limit), checkedMultiply(2, n)), 20);
+    const auto bytes = checkedAdd(checkedMultiply(ints, sizeof(int)), n);
+    return checkedAdd(bytes, alignof(int) - 1) / alignof(int) * alignof(int);
 }
 
 template <typename Real, bool Trace>
@@ -294,6 +305,77 @@ void launchTile(Mapping mapping, int blocks, int threads, std::size_t shared_byt
 
 } // namespace
 
+std::string cudaDeviceDescription()
+{
+    int device = 0;
+    int driver = 0;
+    cudaDeviceProp properties{};
+    cudaFuncAttributes kernel{};
+    checkCuda(cudaGetDevice(&device), "select CUDA device");
+    checkCuda(cudaGetDeviceProperties(&properties, device), "read CUDA device properties");
+    checkCuda(cudaFuncGetAttributes(&kernel, scoreWarpTile<false, float, resampleLanes>),
+              "load CUDA AP-MI kernel for the selected device");
+    checkCuda(cudaDriverGetVersion(&driver), "read CUDA driver API version");
+    return std::string(properties.name) + " (device " + std::to_string(device) +
+           ", compute capability " + std::to_string(properties.major) + "." +
+           std::to_string(properties.minor) + ", CUDA driver API " +
+           std::to_string(driver / 1000) + "." + std::to_string(driver % 1000 / 10) + ")";
+}
+
+class CudaResampleScorer::State {
+public:
+    State(const std::vector<int>& ranks, int n, int limit)
+        : n(n), limit(limit), rows(validateRanks(ranks, n, limit)), stride(scratchStride(n, limit)),
+          rankBytes(checkedMultiply(ranks.size(), sizeof(int))), deviceRanks(rankBytes),
+          workspace(checkedMultiply(resampleBlocks * (resampleThreads / resampleLanes), stride)),
+          devicePairs(tilePairs * sizeof(Pair)), deviceResults(tilePairs * sizeof(Result))
+    {
+        checkCuda(cudaMemcpy(deviceRanks.get(), ranks.data(), rankBytes, cudaMemcpyHostToDevice),
+                  "upload CUDA AP-MI ranks");
+    }
+
+    void score(const std::vector<Pair>& pairs, std::vector<Result>& out)
+    {
+        if (pairs.size() > tilePairs)
+            throw std::invalid_argument("CUDA AP-MI pair tile exceeds the resample scorer capacity");
+        validatePairs(pairs, rows);
+        out.resize(pairs.size());
+        if (pairs.empty())
+            return;
+
+        checkCuda(cudaMemcpy(devicePairs.get(), pairs.data(), pairs.size() * sizeof(Pair),
+                             cudaMemcpyHostToDevice), "upload CUDA AP-MI pair tile");
+        launchTile<float, false>(Mapping::subwarp8, resampleBlocks, resampleThreads, 0,
+                                 deviceRanks.get(), n, limit, devicePairs.get(), pairs.size(),
+                                 workspace.get(), stride, deviceResults.get());
+        checkCuda(cudaMemcpy(out.data(), deviceResults.get(), out.size() * sizeof(Result),
+                             cudaMemcpyDeviceToHost), "download CUDA AP-MI results");
+    }
+
+private:
+    const int n;
+    const int limit;
+    const std::size_t rows;
+    const std::size_t stride;
+    const std::size_t rankBytes;
+    DeviceBuffer<int> deviceRanks;
+    DeviceBuffer<unsigned char> workspace;
+    DeviceBuffer<Pair> devicePairs;
+    DeviceBuffer<Result> deviceResults;
+};
+
+CudaResampleScorer::CudaResampleScorer(const std::vector<int>& ranks, int n, int limit)
+    : state(std::make_unique<State>(ranks, n, limit))
+{
+}
+
+CudaResampleScorer::~CudaResampleScorer() = default;
+
+void CudaResampleScorer::score(const std::vector<Pair>& pairs, std::vector<Result>& out)
+{
+    state->score(pairs, out);
+}
+
 GpuTimings scoreGpu(const std::vector<int>& ranks, int n, int limit,
                     const std::vector<Pair>& pairs, int blocks, int threads,
                     std::size_t tile_pairs, bool trace, std::vector<Result>& out,
@@ -302,7 +384,9 @@ GpuTimings scoreGpu(const std::vector<int>& ranks, int n, int limit,
     using Clock = std::chrono::steady_clock;
     using Milliseconds = std::chrono::duration<double, std::milli>;
     const auto start_wall = Clock::now();
-    validateInputs(ranks, n, limit, pairs, blocks, threads, tile_pairs);
+    if (blocks <= 0 || threads <= 0 || tile_pairs == 0)
+        throw std::invalid_argument("CUDA AP-MI launch and tile sizes must be positive");
+    validatePairs(pairs, validateRanks(ranks, n, limit));
     const bool cooperative = mapping != Mapping::thread;
     int lanes_per_pair = 1;
     switch (mapping) {
@@ -331,11 +415,7 @@ GpuTimings scoreGpu(const std::vector<int>& ranks, int n, int limit,
         blocks > properties.maxGridSize[0])
         throw std::invalid_argument("CUDA AP-MI launch exceeds device limits");
 
-    const auto scratch_ints = checkedAdd(checkedAdd(checkedMultiply(6, limit),
-                                                    checkedMultiply(2, n)), 20);
-    const auto scratch_bytes = checkedAdd(checkedMultiply(scratch_ints, sizeof(int)), n);
-    const auto stride = checkedAdd(scratch_bytes, alignof(int) - 1) /
-                        alignof(int) * alignof(int);
+    const auto stride = scratchStride(n, limit);
     const int workers_per_block = threads / lanes_per_pair;
     const auto worker_count = checkedMultiply(blocks, workers_per_block);
     const auto shared_bytes = shared_scratch ? checkedMultiply(workers_per_block, stride) : 0;
