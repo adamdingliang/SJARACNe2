@@ -7,6 +7,11 @@
 #include <string>
 #include "apmi.h"
 
+#ifdef SJARACNE_APMI_BENCH_TRACE
+#include "../../tools/apmi_cuda/apmi_trace.h"
+thread_local std::uint64_t apmi_cuda::cpu_trace = apmi_cuda::kTraceSeed;
+#endif
+
 const char *adaptivePartitionKernelSchema()
 {
    return "sjaracne-apmi-v1";
@@ -17,6 +22,9 @@ double computeAdaptivePartitionMI(const int *xranks, const int *yranks, int N,
                                   AdaptivePartitionWorkspace& workspace,
                                   int *maximumObservedNpar)
 {
+#ifdef SJARACNE_APMI_BENCH_TRACE
+   apmi_cuda::cpu_trace = apmi_cuda::kTraceSeed;
+#endif
    const int M = nparLimit;
 
    int npar = 1;
@@ -78,8 +86,20 @@ double computeAdaptivePartitionMI(const int *xranks, const int *yranks, int N,
       }
 
       double tst = 4 * sum / Nex;
-
-      if (tst > 7.8 || run == 1)
+      const bool split = tst > 7.8 || run == 1;
+#ifdef SJARACNE_APMI_BENCH_TRACE
+      std::uint64_t& trace = apmi_cuda::cpu_trace;
+      apmi_cuda::traceValue(trace, apoc);
+      apmi_cuda::traceValue(trace, akon);
+      for (int i = 0; i < 4; i++)
+         apmi_cuda::traceValue(trace, marg[np + i * M]);
+      for (int i = 0; i < Nex; i++)
+         apmi_cuda::traceValue(trace, apor[i]);
+      for (int i = 0; i < 4; i++)
+         apmi_cuda::traceValue(trace, NN[i]);
+      apmi_cuda::traceValue(trace, split);
+#endif
+      if (split)
       {
          amarg[ 0] = amarg[ 1] = marg[np];
          amarg[ 2] = amarg[ 3] = ave1 + 1;

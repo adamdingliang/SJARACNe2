@@ -1,0 +1,340 @@
+#include "apmi_cuda.h"
+#include "apmi_trace.h"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <utility>
+
+namespace apmi_cuda {
+namespace {
+
+// This is the production CPU partition loop with vector storage replaced by
+// views into one private scratch slot. Preserve its stable packing and the
+// order in which the LIFO stack and leaf MI contributions are visited.
+template <bool Trace>
+__device__ Result scorePair(const int* x, const int* y, int n, int limit, int* scratch)
+{
+    int* poc = scratch;
+    int* kon = poc + limit;
+    int* marg = kon + limit;
+    int* poradi = marg + 4 * static_cast<std::size_t>(limit);
+    int* apor = poradi + n;
+    int* counts = apor + n;
+    int* children = counts + 4;
+    auto* quadrant = reinterpret_cast<unsigned char*>(children + 16);
+
+    // Only the root is live at entry. Each child initializes its stack slot
+    // before it is pushed, so stale entries from the previous pair are inert.
+    poc[0] = 1;
+    kon[0] = n;
+    marg[0] = marg[limit] = 1;
+    marg[2 * limit] = marg[3 * limit] = n;
+    for (int i = 0; i < n; ++i)
+        poradi[i] = i + 1;
+
+    int pending = 1;
+    int peak = 1;
+    bool root = true;
+    double total = 0.0;
+    std::uint64_t digest = Trace ? kTraceSeed : 0;
+
+    while (pending > 0) {
+        const int current = pending - 1;
+        int first = poc[current];
+        int last = kon[current];
+        const int size = last - first + 1;
+        const int xmin = marg[current];
+        const int ymin = marg[current + limit];
+        const int xmax = marg[current + 2 * limit];
+        const int ymax = marg[current + 3 * limit];
+        const int xmid = (xmin + xmax) / 2;
+        const int ymid = (ymin + ymax) / 2;
+
+        for (int q = 0; q < 4; ++q)
+            counts[q] = 0;
+        for (int i = 0; i < size; ++i) {
+            apor[i] = poradi[first + i - 1];
+            const int k = apor[i] - 1;
+            const int q = (x[k] <= xmid ? 0 : 2) + (y[k] <= ymid ? 0 : 1);
+            quadrant[i] = static_cast<unsigned char>(q);
+            ++counts[q];
+        }
+
+        const double expected = size / 4.0;
+        double sum = 0.0;
+        for (int q = 0; q < 4; ++q) {
+            const double delta = counts[q] - expected;
+            sum += delta * delta;
+        }
+        const bool split = 4 * sum / size > 7.8 || root;
+        root = false;
+
+        if constexpr (Trace) {
+            traceValue(digest, first);
+            traceValue(digest, last);
+            traceValue(digest, xmin);
+            traceValue(digest, ymin);
+            traceValue(digest, xmax);
+            traceValue(digest, ymax);
+            for (int i = 0; i < size; ++i)
+                traceValue(digest, apor[i]);
+            for (int q = 0; q < 4; ++q)
+                traceValue(digest, counts[q]);
+            traceValue(digest, split);
+        }
+
+        if (split) {
+            children[0] = children[1] = xmin;
+            children[2] = children[3] = xmid + 1;
+            children[4] = children[6] = ymin;
+            children[5] = children[7] = ymid + 1;
+            children[8] = children[9] = xmid;
+            children[10] = children[11] = xmax;
+            children[12] = children[14] = ymid;
+            children[13] = children[15] = ymax;
+
+            int write_position[4] = {-1, -1, -1, -1};
+            int next_position = first - 1;
+            for (int q = 0; q < 4; ++q) {
+                if (counts[q] > 2) {
+                    write_position[q] = next_position;
+                    next_position += counts[q];
+                }
+            }
+            for (int i = 0; i < size; ++i) {
+                const int q = quadrant[i];
+                if (write_position[q] >= 0)
+                    poradi[write_position[q]++] = apor[i];
+            }
+
+            --pending;
+            for (int q = 0; q < 4; ++q) {
+                if (counts[q] > 2) {
+                    if (++pending > limit)
+                        return {0.0, peak, Status::overflow, digest};
+                    if (pending > peak)
+                        peak = pending;
+                    last = first + counts[q] - 1;
+                    const int slot = pending - 1;
+                    poc[slot] = first;
+                    kon[slot] = last;
+                    for (int edge = 0; edge < 4; ++edge)
+                        marg[slot + edge * limit] = children[q + 4 * edge];
+                    first = last + 1;
+                } else if (counts[q] > 0) {
+                    const double nx = children[q + 8] - children[q] + 1;
+                    const double ny = children[q + 12] - children[q + 4] + 1;
+                    total += counts[q] * log(counts[q] / (nx * ny));
+                }
+            }
+        } else {
+            const double nx = xmax - xmin + 1;
+            const double ny = ymax - ymin + 1;
+            total += size * log(size / (nx * ny));
+            --pending;
+        }
+    }
+
+    const double score = total / n + log(static_cast<double>(n));
+    return {score, peak, isfinite(score) ? Status::ok : Status::nonfinite, digest};
+}
+
+template <bool Trace>
+__global__ void scoreTile(const int* ranks, int n, int limit, const Pair* pairs,
+                          std::size_t pair_count, unsigned char* workspace,
+                          std::size_t workspace_stride, Result* out)
+{
+    const std::size_t worker =
+        static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t worker_count = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    auto* scratch = reinterpret_cast<int*>(workspace + worker * workspace_stride);
+
+    for (std::size_t i = worker; i < pair_count; i += worker_count) {
+        const auto pair = pairs[i];
+        const auto* x = ranks + static_cast<std::size_t>(pair.x) * n;
+        const auto* y = ranks + static_cast<std::size_t>(pair.y) * n;
+        out[i] = scorePair<Trace>(x, y, n, limit, scratch);
+    }
+}
+
+void checkCuda(cudaError_t status, const char* operation)
+{
+    if (status != cudaSuccess)
+        throw std::runtime_error(std::string(operation) + ": " + cudaGetErrorString(status));
+}
+
+std::size_t checkedAdd(std::size_t a, std::size_t b)
+{
+    if (a > std::numeric_limits<std::size_t>::max() - b)
+        throw std::overflow_error("CUDA AP-MI size overflow");
+    return a + b;
+}
+
+std::size_t checkedMultiply(std::size_t a, std::size_t b)
+{
+    if (b != 0 && a > std::numeric_limits<std::size_t>::max() / b)
+        throw std::overflow_error("CUDA AP-MI size overflow");
+    return a * b;
+}
+
+template <typename T>
+class DeviceBuffer {
+public:
+    explicit DeviceBuffer(std::size_t bytes)
+    {
+        checkCuda(cudaMalloc(reinterpret_cast<void**>(&pointer), bytes), "cudaMalloc");
+    }
+
+    DeviceBuffer(const DeviceBuffer&) = delete;
+    DeviceBuffer& operator=(const DeviceBuffer&) = delete;
+
+    // Exception-path cleanup cannot propagate a second error.
+    ~DeviceBuffer() { if (pointer) cudaFree(pointer); }
+    T* get() const { return pointer; }
+    void close() { checkCuda(cudaFree(std::exchange(pointer, nullptr)), "cudaFree"); }
+
+private:
+    T* pointer = nullptr;
+};
+
+class Event {
+public:
+    Event() { checkCuda(cudaEventCreate(&event), "cudaEventCreate"); }
+    Event(const Event&) = delete;
+    Event& operator=(const Event&) = delete;
+    ~Event() { if (event) cudaEventDestroy(event); }
+    cudaEvent_t get() const { return event; }
+    void close() { checkCuda(cudaEventDestroy(std::exchange(event, nullptr)), "cudaEventDestroy"); }
+
+private:
+    cudaEvent_t event = nullptr;
+};
+
+template <typename Operation>
+double timeCuda(const Event& start, const Event& end, Operation operation)
+{
+    checkCuda(cudaEventRecord(start.get()), "cudaEventRecord(start)");
+    operation();
+    checkCuda(cudaEventRecord(end.get()), "cudaEventRecord(end)");
+    checkCuda(cudaEventSynchronize(end.get()), "cudaEventSynchronize");
+    float milliseconds = 0;
+    checkCuda(cudaEventElapsedTime(&milliseconds, start.get(), end.get()), "cudaEventElapsedTime");
+    return milliseconds;
+}
+
+void validateInputs(const std::vector<int>& ranks, int n, int limit, const std::vector<Pair>& pairs,
+                    int blocks, int threads, std::size_t tile_pairs)
+{
+    if (n <= 0 || n > std::numeric_limits<int>::max() / 2 ||
+        limit <= 0 || limit > std::numeric_limits<int>::max() / 4 ||
+        ranks.empty() || ranks.size() % n != 0)
+        throw std::invalid_argument("invalid CUDA AP-MI rank or workspace dimensions");
+    if (blocks <= 0 || threads <= 0 || tile_pairs == 0)
+        throw std::invalid_argument("CUDA AP-MI launch and tile sizes must be positive");
+    const std::size_t rows = ranks.size() / n;
+    for (const auto pair : pairs) {
+        if (pair.x >= rows || pair.y >= rows)
+            throw std::invalid_argument("CUDA AP-MI pair index exceeds the rank row count");
+    }
+
+    // The estimator assumes ordinal ranks. Repeated ranks may otherwise keep
+    // producing a single unsplittable child without growing the live stack.
+    std::vector<unsigned char> seen(n);
+    for (std::size_t offset = 0; offset < ranks.size(); offset += n) {
+        std::fill(seen.begin(), seen.end(), 0);
+        for (int i = 0; i < n; ++i) {
+            const int rank = ranks[offset + i];
+            if (rank < 1 || rank > n || seen[rank - 1])
+                throw std::invalid_argument("CUDA AP-MI rank rows must be permutations of 1..n");
+            seen[rank - 1] = 1;
+        }
+    }
+}
+
+} // namespace
+
+GpuTimings scoreGpu(const std::vector<int>& ranks, int n, int limit,
+                    const std::vector<Pair>& pairs, int blocks, int threads,
+                    std::size_t tile_pairs, bool trace, std::vector<Result>& out)
+{
+    using Clock = std::chrono::steady_clock;
+    using Milliseconds = std::chrono::duration<double, std::milli>;
+    const auto start_wall = Clock::now();
+    validateInputs(ranks, n, limit, pairs, blocks, threads, tile_pairs);
+    out.resize(pairs.size());
+    if (pairs.empty())
+        return {};
+
+    int device = 0;
+    cudaDeviceProp properties{};
+    checkCuda(cudaGetDevice(&device), "cudaGetDevice");
+    checkCuda(cudaGetDeviceProperties(&properties, device), "cudaGetDeviceProperties");
+    if (threads > properties.maxThreadsPerBlock || threads > properties.maxThreadsDim[0] ||
+        blocks > properties.maxGridSize[0])
+        throw std::invalid_argument("CUDA AP-MI launch exceeds device limits");
+
+    const auto scratch_ints = checkedAdd(checkedAdd(checkedMultiply(6, limit),
+                                                    checkedMultiply(2, n)), 20);
+    const auto scratch_bytes = checkedAdd(checkedMultiply(scratch_ints, sizeof(int)), n);
+    const auto stride = checkedAdd(scratch_bytes, alignof(int) - 1) /
+                        alignof(int) * alignof(int);
+    const auto worker_count = checkedMultiply(blocks, threads);
+    const auto workspace_bytes = checkedMultiply(worker_count, stride);
+    const auto rank_bytes = checkedMultiply(ranks.size(), sizeof(int));
+    const auto capacity = std::min(tile_pairs, pairs.size());
+    const auto pair_bytes = checkedMultiply(capacity, sizeof(Pair));
+    const auto result_bytes = checkedMultiply(capacity, sizeof(Result));
+    GpuTimings timing{};
+    timing.allocated_bytes = checkedAdd(checkedAdd(rank_bytes, workspace_bytes),
+                                        checkedAdd(pair_bytes, result_bytes));
+
+    DeviceBuffer<int> device_ranks(rank_bytes);
+    DeviceBuffer<unsigned char> workspace(workspace_bytes);
+    DeviceBuffer<Pair> device_pairs(pair_bytes);
+    DeviceBuffer<Result> device_results(result_bytes);
+    Event start;
+    Event end;
+    timing.setup_ms = Milliseconds(Clock::now() - start_wall).count();
+
+    timing.h2d_ms = timeCuda(start, end, [&] {
+        checkCuda(cudaMemcpyAsync(device_ranks.get(), ranks.data(), rank_bytes,
+                                  cudaMemcpyHostToDevice), "upload CUDA AP-MI ranks");
+    });
+    for (std::size_t offset = 0; offset < pairs.size();) {
+        const auto count = std::min(capacity, pairs.size() - offset);
+        timing.h2d_ms += timeCuda(start, end, [&] {
+            checkCuda(cudaMemcpyAsync(device_pairs.get(), pairs.data() + offset, count * sizeof(Pair),
+                                      cudaMemcpyHostToDevice), "upload CUDA AP-MI pair tile");
+        });
+        timing.kernel_ms += timeCuda(start, end, [&] {
+            if (trace)
+                scoreTile<true><<<blocks, threads>>>(device_ranks.get(), n, limit, device_pairs.get(),
+                                                      count, workspace.get(), stride, device_results.get());
+            else
+                scoreTile<false><<<blocks, threads>>>(device_ranks.get(), n, limit, device_pairs.get(),
+                                                       count, workspace.get(), stride, device_results.get());
+            checkCuda(cudaGetLastError(), "launch CUDA AP-MI kernel");
+        });
+        timing.d2h_ms += timeCuda(start, end, [&] {
+            checkCuda(cudaMemcpyAsync(out.data() + offset, device_results.get(), count * sizeof(Result),
+                                      cudaMemcpyDeviceToHost), "download CUDA AP-MI results");
+        });
+        offset += count;
+    }
+    end.close();
+    start.close();
+    device_results.close();
+    device_pairs.close();
+    workspace.close();
+    device_ranks.close();
+    timing.wall_ms = Milliseconds(Clock::now() - start_wall).count();
+    return timing;
+}
+
+} // namespace apmi_cuda

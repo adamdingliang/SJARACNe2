@@ -2349,6 +2349,78 @@ static void BuildRankCache(const Microarray_Set& data, int maNum,
    }
 }
 
+#ifdef SJARACNE_APMI_BENCH_CAPTURE
+static void captureRankCache(const char* path, const Microarray_Set& data,
+                             int maNum, int nparLimit, double threshold,
+                             double noise2, int controlId, const std::vector<int>& ids,
+                             const std::vector<int>& rankRows,
+                             const std::vector<int>& rankCache)
+{
+   static_assert(sizeof(int) == 4 && sizeof(double) == 8 &&
+                 std::numeric_limits<double>::is_iec559,
+                 "AP-MI capture requires 32-bit int and binary64.");
+   const std::uint32_t endianCheck = 1;
+   if (*reinterpret_cast<const unsigned char*>(&endianCheck) != 1)
+      throw std::runtime_error("AP-MI capture requires a little-endian host.");
+
+   std::uint64_t pairLimit = std::numeric_limits<std::uint64_t>::max();
+   if (const char* setting = std::getenv("SJARACNE_APMI_CAPTURE_PAIRS"))
+   {
+      const std::string value(setting);
+      if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos ||
+          (pairLimit = std::stoull(value)) == 0)
+         throw std::runtime_error("SJARACNE_APMI_CAPTURE_PAIRS must be a positive integer.");
+   }
+
+   std::ofstream out;
+   out.exceptions(std::ios::failbit | std::ios::badbit);
+   out.open(path, std::ios::binary);
+   const std::uint32_t observations = maNum;
+   const std::uint32_t rows = rankCache.size() / observations;
+   const std::uint32_t partitions = nparLimit;
+   std::uint64_t pairCount = 0;
+   // The benchmark file uses packed fields, not the layout of a C++ struct.
+   out.write("APMICAP1", 8);
+   out.write(reinterpret_cast<const char*>(&observations), sizeof(observations));
+   out.write(reinterpret_cast<const char*>(&rows), sizeof(rows));
+   out.write(reinterpret_cast<const char*>(&partitions), sizeof(partitions));
+   const auto pairCountOffset = out.tellp();
+   out.write(reinterpret_cast<const char*>(&pairCount), sizeof(pairCount));
+   out.write(reinterpret_cast<const char*>(&threshold), sizeof(threshold));
+   out.write(reinterpret_cast<const char*>(&noise2), sizeof(noise2));
+   if (!rankCache.empty())
+      out.write(reinterpret_cast<const char*>(rankCache.data()), rankCache.size() * sizeof(int));
+
+   // Match createEdgeMatrix, computeOneRow, and calculateMI in sweep order.
+   const bool allPairs = ids.empty();
+   const int markers = data.markerset.size();
+   const int sources = allPairs ? markers : ids.size();
+   for (int i = 0; i < sources && pairCount < pairLimit; ++i)
+   {
+      const int hub = allPairs ? i : ids[i];
+      if (hub == controlId || (allPairs && !data.markerset[hub].isActive))
+         continue;
+      for (int target = allPairs ? hub + 1 : 0; target < markers && pairCount < pairLimit; ++target)
+      {
+         if (target == controlId || !data.markerset[target].isActive || data.isSameGene(hub, target))
+            continue;
+         if (rankRows[hub] < 0 || rankRows[target] < 0)
+            throw std::runtime_error("AP-MI capture encountered an uncached marker rank.");
+         const std::uint32_t pair[] = {
+            static_cast<std::uint32_t>(rankRows[hub]),
+            static_cast<std::uint32_t>(rankRows[target])
+         };
+         out.write(reinterpret_cast<const char*>(pair), sizeof(pair));
+         ++pairCount;
+      }
+   }
+   out.seekp(pairCountOffset);
+   out.write(reinterpret_cast<const char*>(&pairCount), sizeof(pairCount));
+   out.close();
+   std::cout << "[AP-MI capture] Wrote " << pairCount << " pairs to " << path << std::endl;
+}
+#endif
+
 //------------------------------------------------------------------------------------
 
 double Microarray_Set::calculateMI(int maNum, int probeId1, int probeId2,
@@ -2515,6 +2587,15 @@ void Microarray_Set::createEdgeMatrix(int maNum, Matrix& matrix, double threshol
    std::cout << "[MI] Cached ranks for " << numRankedMarkers << " genes x " << maNum
              << " observations in " << std::difftime(t2, t1) << " seconds ("
              << rankCacheMiB << " MiB)." << std::endl;
+
+#ifdef SJARACNE_APMI_BENCH_CAPTURE
+   if (const char* path = std::getenv("SJARACNE_APMI_CAPTURE"))
+   {
+      captureRankCache(path, *this, maNum, nparLimit, threshold, noise2, controlId,
+                       ids, rankRows, rankCache);
+      std::exit(EXIT_SUCCESS);
+   }
+#endif
 
    if (hasSource)
       try
