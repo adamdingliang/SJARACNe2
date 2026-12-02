@@ -1,9 +1,9 @@
 # Standalone CUDA AP-MI benchmark
 
-This experiment compares one independent CUDA thread per pair with one warp
-per pair. Each worker owns one scratch slot and reuses it for its grid-stride
-assignments. In the warp mapping, lanes count quadrants and pack observations
-cooperatively, while lane zero evaluates splits and accumulates MI in CPU
+This experiment compares one independent CUDA thread per pair with teams of
+eight or 32 lanes per pair. Each worker owns one scratch slot and reuses it for
+its grid-stride assignments. In the cooperative mappings, lanes count quadrants
+and pack observations, while the team leader evaluates splits and accumulates MI in CPU
 order. The runner uploads a resample's CPU rank cache once and streams bounded
 tiles of pair IDs and results. It links the production CPU estimator from
 `SJARACNe/src/apmi.cpp` for comparison. The native AP-MI capture and trace hooks
@@ -52,10 +52,11 @@ benchmark currently handles inference with the native noise correction
 disabled. It checks the exact retained-pair decisions from the native cutoff
 and reports bitwise score differences and absolute, relative, and ULP errors.
 
-The optional arguments after the repeat count are `thread|warp`, `fp64|fp32`,
-and `global|shared`. The default is `thread fp64 global`. The warp mapping needs
-a block size divisible by 32. It supports global scratch and dynamic shared
-scratch when the workspace fits the device's default per-block limit.
+The optional arguments after the repeat count are `thread|subwarp8|warp`,
+`fp64|fp32`, and `global|shared`. The default is `thread fp64 global`. The
+cooperative mappings need a block size divisible by 32 and support dynamic
+shared scratch when the workspace fits the default per-block limit. `subwarp8`
+uses four independently masked teams per warp and requires FP64.
 `fp32` keeps split decisions in FP64 and changes only MI score arithmetic.
 It reports threshold decision changes as diagnostics against the CPU FP64
 reference. FP64 runs require identical retained-pair decisions.
@@ -154,3 +155,47 @@ for precision in fp64 fp32; do
         warp "$precision" shared
 done
 ```
+
+## Eight lanes per pair in FP64
+
+The `subwarp8` mapping lets the CUDA warp's four aligned groups of eight
+lanes score separate pairs. Each group has private scratch and uses its own
+mask to count and compact observations. The group leader maintains the CPU
+split logic and FP64 accumulation order.
+
+The same seed-1 BRCA100 million-pair capture was run three times per launch.
+The GPU wall medians include setup and transfers. At equal launch geometry
+the 8-lane kernel uses four times as many pair workers. The 64 × 128 subwarp
+launch and 256 × 128 full-warp launch both use 1,024 pair workers.
+
+| Lanes per pair | Scratch | Blocks × threads | Pair workers | GPU kernel (ms) | GPU wall (ms) |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 32 | Shared | 256 × 128 | 1,024 | 124.800 | 135.543 |
+| 8 | Shared | 64 × 128 | 1,024 | 47.407 | 58.486 |
+| 8 | Shared | 128 × 128 | 2,048 | 47.086 | 57.602 |
+| 8 | Shared | 256 × 128 | 4,096 | 42.434 | 54.258 |
+| 8 | Shared | 128 × 64 | 1,024 | 42.150 | 53.210 |
+| 32 | Global | 256 × 128 | 1,024 | 125.663 | 136.759 |
+| 8 | Global | 64 × 128 | 1,024 | 47.551 | 59.014 |
+| 8 | Global | 256 × 128 | 4,096 | 38.418 | 49.739 |
+
+All scores matched the FP64 CPU reference bit for bit and retained the same
+2,191 pairs. At 80 observations, shared scratch for the eight-lane mapping
+takes 28,160 bytes per 128-thread block. A 256-thread block needs 56,320 bytes
+and exceeds the default shared limit, so use global scratch for that size.
+
+```sh
+"$out/apmi_cuda_bench" "$out/brca100-seed1.bin" 256 128 262144 3 subwarp8 fp64 global
+"$out/apmi_cuda_bench" "$out/brca100-seed1-full.bin" 256 128 262144 1 subwarp8 fp64 global
+```
+
+On the complete seed-1 capture of 73,743,244 pairs, the 256 × 128 global
+eight-lane launch took 3.418 s including setup and transfers (3.017 s in
+the kernel). Its production CPU reference took 41.436 s, a 12.12× scoring
+speedup. This was one measured pass after a warm-up. It matched every CPU
+score bit for bit, peak `Npar` (9), and all 174,843 retained pairs.
+
+The earlier 32-lane run took 9.830 s in FP64 and 3.901 s with FP32 scores on
+the same capture. The eight-lane FP64 run was faster than either in this
+experiment. The comparison covers scoring at 80 observations, and does
+not measure full workflow time or behavior at other sample counts.

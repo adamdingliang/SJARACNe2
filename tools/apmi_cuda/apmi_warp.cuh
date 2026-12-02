@@ -10,19 +10,28 @@
 namespace apmi_cuda {
 namespace warp_detail {
 
-constexpr int width = 32;
+constexpr int warp_width = 32;
 constexpr unsigned full_mask = 0xffffffffu;
+
+template <int Width>
+__device__ inline unsigned groupMask(int first_lane)
+{
+    if constexpr (Width == warp_width)
+        return full_mask;
+    else
+        return ((1u << Width) - 1u) << first_lane;
+}
 
 struct Quadrants {
     unsigned masks[4];
 };
 
-__device__ inline Quadrants voteQuadrants(int quadrant)
+__device__ inline Quadrants voteQuadrants(int quadrant, unsigned group_mask)
 {
     Quadrants votes{};
     #pragma unroll
     for (int q = 0; q < 4; ++q)
-        votes.masks[q] = __ballot_sync(full_mask, quadrant == q);
+        votes.masks[q] = __ballot_sync(group_mask, quadrant == q) & group_mask;
     return votes;
 }
 
@@ -39,8 +48,9 @@ __device__ inline void scatterObservation(int* destination, int observation, int
     }
 }
 
-template <bool Trace, typename Real>
-__device__ Result scoreWarp(const int* x, const int* y, int n, int limit, int* scratch, int lane)
+template <bool Trace, typename Real, int Width>
+__device__ Result scoreWarp(const int* x, const int* y, int n, int limit, int* scratch, int lane,
+                            unsigned group_mask, unsigned lower_lanes)
 {
     int* poc = scratch;
     int* kon = poc + limit;
@@ -55,17 +65,15 @@ __device__ Result scoreWarp(const int* x, const int* y, int n, int limit, int* s
         marg[0] = marg[limit] = 1;
         marg[2 * limit] = marg[3 * limit] = n;
     }
-    for (int i = lane; i < n; i += width)
+    for (int i = lane; i < n; i += Width)
         poradi[i] = i + 1;
-    __syncwarp(full_mask);
+    __syncwarp(group_mask);
 
     int pending = 1;
     int peak = 1;
     bool root = true;
     Real total = 0;
     std::uint64_t digest = Trace ? kTraceSeed : 0;
-    const unsigned lower_lanes = (1u << lane) - 1u;
-
     while (pending > 0) {
         const int current = pending - 1;
         const int first = poc[current];
@@ -77,13 +85,13 @@ __device__ Result scoreWarp(const int* x, const int* y, int n, int limit, int* s
         const int ymax = marg[current + 3 * limit];
         const int xmid = (xmin + xmax) / 2;
         const int ymid = (ymin + ymax) / 2;
-        const bool single_tile = size <= width;
+        const bool single_tile = size <= Width;
         int counts[4] = {};
         Quadrants votes{};
         int observation = 0;
         int quadrant = -1;
 
-        for (int tile = 0; tile < size; tile += width) {
+        for (int tile = 0; tile < size; tile += Width) {
             const int i = tile + lane;
             quadrant = -1;
             if (i < size) {
@@ -95,7 +103,7 @@ __device__ Result scoreWarp(const int* x, const int* y, int n, int limit, int* s
                     quadrant_scratch[i] = static_cast<unsigned char>(quadrant);
                 }
             }
-            votes = voteQuadrants(quadrant);
+            votes = voteQuadrants(quadrant, group_mask);
             #pragma unroll
             for (int q = 0; q < 4; ++q)
                 counts[q] += __popc(votes.masks[q]);
@@ -113,13 +121,13 @@ __device__ Result scoreWarp(const int* x, const int* y, int n, int limit, int* s
                 }
                 split = 4 * sum / size > 7.8;
             }
-            split = __shfl_sync(full_mask, split, 0);
+            split = __shfl_sync(group_mask, split, 0, Width);
         }
         root = false;
 
         // Readers must finish the parent snapshot before any lane replaces
         // its portion of poradi. Trace also reads the other lanes' snapshot.
-        __syncwarp(full_mask);
+        __syncwarp(group_mask);
         if constexpr (Trace) {
             if (lane == 0) {
                 traceValue(digest, first);
@@ -136,7 +144,7 @@ __device__ Result scoreWarp(const int* x, const int* y, int n, int limit, int* s
                     traceValue(digest, counts[q]);
                 traceValue(digest, split);
             }
-            __syncwarp(full_mask);
+            __syncwarp(group_mask);
         }
 
         if (!split) {
@@ -170,10 +178,10 @@ __device__ Result scoreWarp(const int* x, const int* y, int n, int limit, int* s
             #pragma unroll
             for (int q = 0; q < 4; ++q)
                 tile_offsets[q] = offsets[q];
-            for (int tile = 0; tile < size; tile += width) {
+            for (int tile = 0; tile < size; tile += Width) {
                 const int i = tile + lane;
                 const int q = i < size ? quadrant_scratch[i] : -1;
-                const auto tile_votes = voteQuadrants(q);
+                const auto tile_votes = voteQuadrants(q, group_mask);
                 const int sample = i < size ? apor[i] : 0;
                 scatterObservation(poradi, sample, q, lower_lanes, tile_votes, counts, tile_offsets);
                 #pragma unroll
@@ -208,7 +216,7 @@ __device__ Result scoreWarp(const int* x, const int* y, int n, int limit, int* s
         }
         pending = next_pending;
         // The next child can read each lane's scatter and lane zero's stack.
-        __syncwarp(full_mask);
+        __syncwarp(group_mask);
     }
 
     const double score = lane == 0 ? static_cast<double>(finishScore<Real>(total, n)) : 0.0;
@@ -217,25 +225,31 @@ __device__ Result scoreWarp(const int* x, const int* y, int n, int limit, int* s
 
 } // namespace warp_detail
 
-template <bool Trace, typename Real>
+template <bool Trace, typename Real, int Width = 32>
 __global__ void scoreWarpTile(const int* ranks, int n, int limit, const Pair* pairs,
                               std::size_t pair_count, unsigned char* workspace,
                               std::size_t workspace_stride, Result* out)
 {
+    static_assert(Width == 8 || Width == warp_detail::warp_width);
     extern __shared__ __align__(16) unsigned char block_workspace[];
-    const int lane = threadIdx.x % warp_detail::width;
-    const auto block_warp = threadIdx.x / warp_detail::width;
-    const auto warps_per_block = blockDim.x / warp_detail::width;
-    const auto worker = static_cast<std::size_t>(blockIdx.x) * warps_per_block + block_warp;
-    const auto worker_count = static_cast<std::size_t>(gridDim.x) * warps_per_block;
+    const int warp_lane = threadIdx.x % warp_detail::warp_width;
+    const int lane = warp_lane % Width;
+    // Ballots use physical warp bits, even when a group has fewer than 32 lanes.
+    const unsigned group_mask = warp_detail::groupMask<Width>(warp_lane - lane);
+    const unsigned lower_lanes = (1u << warp_lane) - 1u;
+    const auto block_group = threadIdx.x / Width;
+    const auto groups_per_block = blockDim.x / Width;
+    const auto worker = static_cast<std::size_t>(blockIdx.x) * groups_per_block + block_group;
+    const auto worker_count = static_cast<std::size_t>(gridDim.x) * groups_per_block;
     auto* scratch = reinterpret_cast<int*>(workspace ? workspace + worker * workspace_stride
-                                                    : block_workspace + block_warp * workspace_stride);
+                                                    : block_workspace + block_group * workspace_stride);
 
     for (std::size_t i = worker; i < pair_count; i += worker_count) {
         const auto pair = pairs[i];
         const auto* x = ranks + static_cast<std::size_t>(pair.x) * n;
         const auto* y = ranks + static_cast<std::size_t>(pair.y) * n;
-        const auto result = warp_detail::scoreWarp<Trace, Real>(x, y, n, limit, scratch, lane);
+        const auto result = warp_detail::scoreWarp<Trace, Real, Width>(
+            x, y, n, limit, scratch, lane, group_mask, lower_lanes);
         if (lane == 0)
             out[i] = result;
     }

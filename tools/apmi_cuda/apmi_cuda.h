@@ -13,7 +13,7 @@ struct Pair {
 };
 
 enum class Status : int { ok, overflow, nonfinite };
-enum class Mapping { thread, warp };
+enum class Mapping { thread, warp, subwarp8 };
 enum class Precision { fp64, fp32 };
 enum class Scratch { global, shared };
 

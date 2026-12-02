@@ -143,6 +143,27 @@ struct CutoffCounts {
     std::size_t falseDropped = 0;
 };
 
+Mapping parseMapping(const std::string& value)
+{
+    if (value == "thread")
+        return Mapping::thread;
+    if (value == "subwarp8")
+        return Mapping::subwarp8;
+    if (value == "warp")
+        return Mapping::warp;
+    throw std::runtime_error("Expected thread|subwarp8|warp.");
+}
+
+const char* mappingName(Mapping mapping)
+{
+    switch (mapping) {
+    case Mapping::thread: return "thread";
+    case Mapping::subwarp8: return "subwarp8";
+    case Mapping::warp: return "warp";
+    }
+    throw std::logic_error("Unrecognized CUDA mapping.");
+}
+
 CutoffCounts validate(const Capture& capture, const std::vector<Result>& cpu,
                       const std::vector<Result>& gpu, Precision precision, bool report)
 {
@@ -228,7 +249,7 @@ void run(const Capture& capture, int blocks, int threads, std::size_t tile, int 
               << " npar_limit=" << capture.limit << " cutoff=" << capture.cutoff
               << " blocks=" << blocks << " threads=" << threads
               << " tile_pairs=" << tile << " repeats=" << repeats
-              << " mapping=" << (mapping == Mapping::warp ? "warp" : "thread")
+              << " mapping=" << mappingName(mapping)
               << " precision=" << (precision == Precision::fp32 ? "fp32" : "fp64")
               << " scratch=" << (scratch == Scratch::shared ? "shared" : "global") << '\n';
 
@@ -287,7 +308,7 @@ int main(int argc, char** argv)
 {
     if (argc < 4 || argc > 9) {
         std::cerr << "usage: apmi_cuda_bench CAPTURE BLOCKS THREADS [TILE_PAIRS=262144] [REPEATS=3]"
-                     " [thread|warp] [fp64|fp32] [global|shared]\n";
+                     " [thread|subwarp8|warp] [fp64|fp32] [global|shared]\n";
         return 2;
     }
     try {
@@ -297,16 +318,17 @@ int main(int argc, char** argv)
         const auto tile = argc >= 5 ? positive(argv[4], std::numeric_limits<std::size_t>::max())
                                     : 262144;
         const auto repeats = argc >= 6 ? static_cast<int>(positive(argv[5], 1000)) : 3;
-        const std::string mapping = argc >= 7 ? argv[6] : "thread";
+        const Mapping mapping = parseMapping(argc >= 7 ? argv[6] : "thread");
         const std::string precision = argc >= 8 ? argv[7] : "fp64";
         const std::string scratch = argc >= 9 ? argv[8] : "global";
-        if ((mapping != "thread" && mapping != "warp") ||
-            (precision != "fp64" && precision != "fp32") ||
+        if ((precision != "fp64" && precision != "fp32") ||
             (scratch != "global" && scratch != "shared"))
-            throw std::runtime_error("Expected thread|warp, fp64|fp32, and global|shared.");
+            throw std::runtime_error("Expected fp64|fp32 and global|shared.");
+        if (mapping == Mapping::subwarp8 && precision != "fp64")
+            throw std::runtime_error("subwarp8 requires FP64 scoring.");
         const auto capture = loadCapture(argv[1]);
         run(capture, blocks, threads, static_cast<std::size_t>(tile), repeats,
-            mapping == "warp" ? Mapping::warp : Mapping::thread,
+            mapping,
             precision == "fp32" ? Precision::fp32 : Precision::fp64,
             scratch == "shared" ? Scratch::shared : Scratch::global);
         return 0;

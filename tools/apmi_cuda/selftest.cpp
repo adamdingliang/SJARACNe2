@@ -207,6 +207,10 @@ int main()
       const TestConfig configs[]{
          {"thread fp64 global", Mapping::thread, Precision::fp64, Scratch::global, 3, 7},
          {"thread fp32 global", Mapping::thread, Precision::fp32, Scratch::global, 3, 7},
+         // Four teams in one physical warp see different partition trees,
+         // and a seven-pair tile leaves one team idle on its second stride.
+         {"subwarp8 fp64 global", Mapping::subwarp8, Precision::fp64, Scratch::global, 32, 7},
+         {"subwarp8 fp64 shared", Mapping::subwarp8, Precision::fp64, Scratch::shared, 32, 7},
          {"warp fp64 global", Mapping::warp, Precision::fp64, Scratch::global, 96, 7},
          {"warp fp32 global", Mapping::warp, Precision::fp32, Scratch::global, 96, 7},
          {"warp fp64 shared", Mapping::warp, Precision::fp64, Scratch::shared, 96, 7},
@@ -217,6 +221,9 @@ int main()
          TestStats stats;
          for (int n : {1, 2, 3, 31, 32, 33, 80, 127, 1000})
             checkPairs(rankFixtures(n), n, 40, reusePairs, config, stats);
+         if (config.mapping == Mapping::subwarp8)
+            for (int n : {7, 8, 9})
+               checkPairs(rankFixtures(n), n, 40, reusePairs, config, stats);
          checkPairs(exactSplitBoundaryRanks(), 120, 40, {{0, 1}, {1, 0}}, config, stats);
          checkPairs(overflowRanks, 6, 1, overflowPairs, config, stats);
          if (stats.overflows != 2)
@@ -230,13 +237,17 @@ int main()
                    << std::scientific << std::setprecision(3) << stats.maxAbsError << '\n';
       }
 
-      for (int threads : {128, 256})
+      const TestConfig geometryConfigs[]{
+         {"warp fp64 shared geometry", Mapping::warp, Precision::fp64, Scratch::shared, 128, 17},
+         {"warp fp64 shared geometry", Mapping::warp, Precision::fp64, Scratch::shared, 256, 17},
+         {"subwarp8 fp64 shared geometry", Mapping::subwarp8, Precision::fp64, Scratch::shared, 128, 17},
+         {"subwarp8 fp64 global geometry", Mapping::subwarp8, Precision::fp64, Scratch::global, 256, 17},
+      };
+      for (const auto& config : geometryConfigs)
       {
-         const TestConfig config{"warp fp64 shared geometry", Mapping::warp, Precision::fp64,
-                                 Scratch::shared, threads, 17};
          TestStats stats;
          checkPairs(rankFixtures(80), 80, 40, reusePairs, config, stats);
-         std::cout << config.name << " with " << threads << " threads: " << stats.compared
+         std::cout << config.name << " with " << config.threads << " threads: " << stats.compared
                    << " matching partition fingerprints, statuses, and peaks\n";
       }
       std::cout << "AP-MI CUDA self-test passed\n";

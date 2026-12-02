@@ -268,12 +268,19 @@ void launchTile(Mapping mapping, int blocks, int threads, std::size_t shared_byt
                 const int* ranks, int n, int limit, const Pair* pairs, std::size_t count,
                 unsigned char* workspace, std::size_t stride, Result* out)
 {
-    if (mapping == Mapping::warp)
+    if (mapping == Mapping::subwarp8) {
+        if constexpr (std::is_same_v<Real, double>)
+            scoreWarpTile<Trace, double, 8><<<blocks, threads, shared_bytes>>>(
+                ranks, n, limit, pairs, count, workspace, stride, out);
+        else
+            throw std::invalid_argument("eight-lane subwarp scoring requires FP64");
+    } else if (mapping == Mapping::warp) {
         scoreWarpTile<Trace, Real><<<blocks, threads, shared_bytes>>>(
             ranks, n, limit, pairs, count, workspace, stride, out);
-    else
+    } else {
         scoreTile<Trace, Real><<<blocks, threads>>>(
             ranks, n, limit, pairs, count, workspace, stride, out);
+    }
     checkCuda(cudaGetLastError(), "launch CUDA AP-MI kernel");
 }
 
@@ -288,12 +295,15 @@ GpuTimings scoreGpu(const std::vector<int>& ranks, int n, int limit,
     using Milliseconds = std::chrono::duration<double, std::milli>;
     const auto start_wall = Clock::now();
     validateInputs(ranks, n, limit, pairs, blocks, threads, tile_pairs);
-    const bool warp_mapping = mapping == Mapping::warp;
+    const bool cooperative = mapping != Mapping::thread;
+    const int lanes_per_pair = mapping == Mapping::subwarp8 ? 8 : (cooperative ? 32 : 1);
     const bool shared_scratch = scratch == Scratch::shared;
-    if (warp_mapping && threads % 32 != 0)
-        throw std::invalid_argument("warp-per-pair requires a block size that is a multiple of 32");
-    if (shared_scratch && !warp_mapping)
-        throw std::invalid_argument("shared scratch is available only for warp-per-pair");
+    if (cooperative && threads % 32 != 0)
+        throw std::invalid_argument("warp and subwarp mappings require a block size divisible by 32");
+    if (mapping == Mapping::subwarp8 && precision != Precision::fp64)
+        throw std::invalid_argument("eight-lane subwarp scoring requires FP64");
+    if (shared_scratch && !cooperative)
+        throw std::invalid_argument("shared scratch requires a warp or subwarp mapping");
     out.resize(pairs.size());
     if (pairs.empty())
         return {};
@@ -311,11 +321,11 @@ GpuTimings scoreGpu(const std::vector<int>& ranks, int n, int limit,
     const auto scratch_bytes = checkedAdd(checkedMultiply(scratch_ints, sizeof(int)), n);
     const auto stride = checkedAdd(scratch_bytes, alignof(int) - 1) /
                         alignof(int) * alignof(int);
-    const int workers_per_block = warp_mapping ? threads / 32 : threads;
+    const int workers_per_block = threads / lanes_per_pair;
     const auto worker_count = checkedMultiply(blocks, workers_per_block);
     const auto shared_bytes = shared_scratch ? checkedMultiply(workers_per_block, stride) : 0;
     if (shared_bytes > properties.sharedMemPerBlock)
-        throw std::invalid_argument("warp shared scratch exceeds the default per-block limit; use global scratch or fewer threads");
+        throw std::invalid_argument("shared scratch exceeds the default per-block limit; use global scratch or fewer threads");
     const auto workspace_bytes = shared_scratch ? 0 : checkedMultiply(worker_count, stride);
     const auto rank_bytes = checkedMultiply(ranks.size(), sizeof(int));
     const auto capacity = std::min(tile_pairs, pairs.size());
