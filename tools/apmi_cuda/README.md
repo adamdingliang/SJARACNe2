@@ -249,8 +249,9 @@ All pre-DPI weights differed, with a maximum absolute change of 4.6646e-7.
 Both native runs used the identical DPI epsilon of 0.12224231542474487.
 `ILMN_1651365 → ILMN_2099277` had pre-DPI weights 0.1719846993093167
 in FP64 and 0.17198487122853598 in FP32. It survived DPI only in FP32.
-FP32 does not preserve the final FP64 graph, so it remains an experimental
-option and the default is unchanged.
+These results describe the standalone precision experiment. The standalone
+benchmark defaults to `thread fp64 global`. The opt-in workflow backend uses
+eight lanes per pair with FP32 scoring and FP64 split decisions.
 
 The run wrote per-seed scoring metrics to `paired-scoring.log` and native
 network comparisons to `network/comparison.json` under the results directory.
