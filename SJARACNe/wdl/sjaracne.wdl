@@ -86,10 +86,13 @@ workflow SJARACNe {
         # Native AP-MI backend for the seeded inference tasks.
         String mi_backend = "cpu"
         Int? cuda_seeds_per_task
-        Boolean cuda_in_memory_consensus = false
+        Boolean? write_raw_graphs
+        # Compatibility with jobs saved before collection became the default.
+        Boolean? cuda_in_memory_consensus
+        Int consensus_workers = 1
 
         # Per-task scheduling requests, not the backend's total memory budget.
-        # The CLI's --jobs/--memory configure Sprocket separately, not WDL inputs.
+        # The CLI's --jobs also sets the native CPU collector's worker count.
         # On the trusted local host backend these are not hard process RAM limits.
         String prepare_memory = "2 GiB"
         String inference_memory = "4 GiB"
@@ -122,6 +125,10 @@ workflow SJARACNe {
         consensus_order: consensus_order,
     }
 
+    Boolean default_write_raw = verify_raw_hashes || profile == "legacy" || select_first([consensus_order, "consensus-first"]) == "dpi-first"
+    Boolean collect = select_first([cuda_in_memory_consensus, !select_first([write_raw_graphs, default_write_raw])])
+    Int worker_count = if collect then min(consensus_workers, bootstrap_num) else 1
+
     # Prepare once: validate expression/hub IDs and resolve the scientific
     # options, then stage LF-normalized copies without changing numeric values.
     # parameters.json binds those options to input and runtime/config hashes.
@@ -132,13 +139,17 @@ workflow SJARACNe {
         options = options,
         mi_backend = mi_backend,
         cuda_seeds_per_task = cuda_seeds_per_task,
+        write_raw_graphs = write_raw_graphs,
         cuda_in_memory_consensus = cuda_in_memory_consensus,
+        in_memory_consensus = collect,
+        consensus_workers = worker_count,
+        verify_raw_hashes = verify_raw_hashes,
         task_memory = prepare_memory,
     }
 
     Int batch_size = select_first([cuda_seeds_per_task, if mi_backend == "cuda" then 10 else 1])
     Boolean batched = mi_backend == "cuda" && batch_size > 1
-    if (!cuda_in_memory_consensus && batched) {
+    if (!collect && batched) {
         scatter (batch in chunk(range(bootstrap_num), batch_size)) {
             call resample_cuda_batch { input:
                 exp_file = prepare_inputs.expression,
@@ -153,7 +164,7 @@ workflow SJARACNe {
     }
 
     # CPU and explicit one-seed CUDA runs keep the single-seed task.
-    if (!cuda_in_memory_consensus && !batched) {
+    if (!collect && !batched) {
         scatter (index in range(bootstrap_num)) {
             call resample_and_estimate_mi { input:
                 exp_file = prepare_inputs.expression,
@@ -166,8 +177,8 @@ workflow SJARACNe {
         }
     }
 
-    Array[File] seed_adjacencies = if cuda_in_memory_consensus then [] else if batched then flatten(select_first([resample_cuda_batch.adjacencies])) else select_first([resample_and_estimate_mi.adjacency])
-    Array[File] seed_provenance = if cuda_in_memory_consensus then [] else if batched then flatten(select_first([resample_cuda_batch.run_provenance])) else select_first([resample_and_estimate_mi.provenance])
+    Array[File] seed_adjacencies = if collect then [] else if batched then flatten(select_first([resample_cuda_batch.adjacencies])) else select_first([resample_and_estimate_mi.adjacency])
+    Array[File] seed_provenance = if collect then [] else if batched then flatten(select_first([resample_cuda_batch.run_provenance])) else select_first([resample_and_estimate_mi.provenance])
 
     # Wait for every seed and verify matching graph/provenance receipts.
     # Consensus-first: retain edges with support >= K, average MI only over
@@ -182,8 +193,9 @@ workflow SJARACNe {
         settings = prepare_inputs.parameters,
         adjacencies = seed_adjacencies,
         run_provenance = seed_provenance,
-        cuda_in_memory_consensus = cuda_in_memory_consensus,
-        cuda_seeds_per_task = batch_size,
+        in_memory_consensus = collect,
+        consensus_workers = worker_count,
+        cuda_seeds_per_task = cuda_seeds_per_task,
         verify_raw_hashes = verify_raw_hashes,
         task_memory = consensus_memory,
     }
@@ -208,9 +220,9 @@ workflow SJARACNe {
         File parameter_info = build_consensus_network.parameter_info
         # Per-seed artifacts and prepared settings remain available for auditing.
         Array[File] adjacencies = seed_adjacencies
-        Array[File] run_provenance = if cuda_in_memory_consensus then build_consensus_network.collector_provenance else seed_provenance
-        Array[File] native_stdout = if cuda_in_memory_consensus then build_consensus_network.collector_stdout else if batched then flatten(select_first([resample_cuda_batch.native_stdout])) else select_first([resample_and_estimate_mi.native_stdout])
-        Array[File] native_stderr = if cuda_in_memory_consensus then build_consensus_network.collector_stderr else if batched then flatten(select_first([resample_cuda_batch.native_stderr])) else select_first([resample_and_estimate_mi.native_stderr])
+        Array[File] run_provenance = if collect then build_consensus_network.collector_provenance else seed_provenance
+        Array[File] native_stdout = if collect then build_consensus_network.collector_stdout else if batched then flatten(select_first([resample_cuda_batch.native_stdout])) else select_first([resample_and_estimate_mi.native_stdout])
+        Array[File] native_stderr = if collect then build_consensus_network.collector_stderr else if batched then flatten(select_first([resample_cuda_batch.native_stderr])) else select_first([resample_and_estimate_mi.native_stderr])
         File validation_report = prepare_inputs.validation_report
         File parameters = prepare_inputs.parameters
         File consensus_provenance = build_consensus_network.provenance
@@ -240,7 +252,11 @@ task prepare_inputs {
         String task_memory = "2 GiB"
         String mi_backend = "cpu"
         Int? cuda_seeds_per_task
-        Boolean cuda_in_memory_consensus = false
+        Boolean? write_raw_graphs
+        Boolean? cuda_in_memory_consensus
+        Boolean in_memory_consensus = false
+        Int consensus_workers = 1
+        Boolean verify_raw_hashes = false
     }
 
     # Pass data via a localized JSON file, not shell-expanded user arguments.
@@ -251,7 +267,11 @@ task prepare_inputs {
         parameters: options,
         mi_backend: mi_backend,
         cuda_seeds_per_task: cuda_seeds_per_task,
+        write_raw_graphs: write_raw_graphs,
         cuda_in_memory_consensus: cuda_in_memory_consensus,
+        in_memory_consensus: in_memory_consensus,
+        consensus_workers: consensus_workers,
+        verify_raw_hashes: verify_raw_hashes,
     })
 
     command <<<
@@ -377,8 +397,8 @@ task resample_cuda_batch {
 # -> DPI in C++, using localized graph paths without adapter staging copies or
 # candidate-weight files. Missing-run edges do not contribute zeros to the mean.
 # DPI-first/legacy uses Python consensus on already-pruned graphs instead.
-# The opt-in CUDA collector runs ordered seeds within this task and folds
-# each result into one persistent in-memory tally with per-seed receipts.
+# The default collector folds ordered CPU or CUDA seeds within this task into
+# an in-memory tally with per-seed receipts.
 # Both paths annotate the retained graph using the full expression matrix.
 task build_consensus_network {
     input {
@@ -388,8 +408,9 @@ task build_consensus_network {
         File settings
         Array[File] adjacencies
         Array[File] run_provenance
-        Boolean cuda_in_memory_consensus = false
-        Int cuda_seeds_per_task = 10
+        Boolean in_memory_consensus = false
+        Int consensus_workers = 1
+        Int? cuda_seeds_per_task
         Boolean verify_raw_hashes = false
         String task_memory = "8 GiB"
     }
@@ -401,7 +422,8 @@ task build_consensus_network {
         settings: settings,
         adjacencies: adjacencies,
         run_provenance: run_provenance,
-        cuda_in_memory_consensus: cuda_in_memory_consensus,
+        in_memory_consensus: in_memory_consensus,
+        consensus_workers: consensus_workers,
         cuda_seeds_per_task: cuda_seeds_per_task,
         verify_raw_hashes: verify_raw_hashes,
     })
@@ -419,13 +441,13 @@ task build_consensus_network {
         File provenance = "consensus_provenance.json"
         File native_stdout = "consensus.native.stdout.txt"
         File native_stderr = "consensus.native.stderr.txt"
-        Array[File] collector_provenance = if cuda_in_memory_consensus then read_lines("run_provenance.txt") else []
-        Array[File] collector_stdout = if cuda_in_memory_consensus then read_lines("native_stdout.txt") else []
-        Array[File] collector_stderr = if cuda_in_memory_consensus then read_lines("native_stderr.txt") else []
+        Array[File] collector_provenance = if in_memory_consensus then read_lines("run_provenance.txt") else []
+        Array[File] collector_stdout = if in_memory_consensus then read_lines("native_stdout.txt") else []
+        Array[File] collector_stderr = if in_memory_consensus then read_lines("native_stderr.txt") else []
     }
 
     requirements {
-        cpu: 1
+        cpu: consensus_workers
         memory: task_memory
     }
 

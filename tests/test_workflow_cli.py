@@ -57,11 +57,14 @@ class TestWorkflowCli(unittest.TestCase):
         return values
 
     def fake_engine(self, command):
+        manifest = json.loads((self.output / "sjaracne_run.json").read_text())
+        in_memory = manifest["in_memory_consensus"]
+        verify_hashes = manifest["verify_raw_hashes"]
+        verification_method = "sha256" if verify_hashes else ("not-applicable" if in_memory else "not-reverified")
         if "--output-dir" not in command:
             output = Path(command[command.index("--outdir") + 1])
             output.mkdir(parents=True, exist_ok=True)
             self.fake_final_outputs(output)
-            manifest = json.loads((self.output / "sjaracne_run.json").read_text())
             if manifest['scientific_options']['consensus_order'] == 'consensus-first':
                 for name in ('consensus.native.stdout.txt', 'consensus.native.stderr.txt'):
                     (output / name).write_text('', encoding='utf-8')
@@ -69,29 +72,32 @@ class TestWorkflowCli(unittest.TestCase):
                 prepared.write_text(json.dumps({'schema': CLI.PARAMETER_SCHEMA,
                     'runtime': manifest['runtime'], 'parameters': manifest['scientific_options'],
                     'mi_backend': manifest['mi_backend'],
+                    'in_memory_consensus': in_memory,
                     'input_sha256': manifest['original_input_sha256'],
                     'original_input_sha256': manifest['original_input_sha256']}), encoding='utf-8')
                 (output / 'consensus_provenance.json').write_text(json.dumps({
                     'schema': 'sjaracne-consensus-v1', 'returncode': 0,
                     'runtime': manifest['runtime'], 'parameters': manifest['scientific_options'],
                     'mi_backend': manifest['mi_backend'],
+                    'in_memory_consensus': in_memory,
                     'prepared_settings_sha256': CLI.sha256(prepared),
                     'input_sha256': manifest['original_input_sha256'],
-                    'raw_hash_verification': {'requested': manifest['verify_raw_hashes'],
-                        'performed': manifest['verify_raw_hashes'],
-                        'method': 'sha256' if manifest['verify_raw_hashes'] else 'not-reverified'},
+                    'raw_hash_verification': {'requested': verify_hashes, 'performed': verify_hashes,
+                        'method': verification_method},
                     'output_sha256': {name: CLI.sha256(output / name) for name in CLI.FINAL_OUTPUTS.values()}
                 }), encoding='utf-8')
             return 0
         engine_root = Path(command[command.index("--output-dir") + 1])
         run = engine_root / "runs/SJARACNe/2026-test-run"
         run.mkdir(parents=True)
-        manifest = json.loads((self.output / "sjaracne_run.json").read_text())
         values = self.fake_final_outputs(run, prefix="SJARACNe.")
+        if in_memory:
+            values["SJARACNe.adjacencies"] = []
         prepared = run / "parameters.json"
         prepared.write_text(json.dumps({"schema": CLI.PARAMETER_SCHEMA,
             "runtime": manifest["runtime"], "parameters": manifest["scientific_options"],
             "mi_backend": manifest["mi_backend"],
+            "in_memory_consensus": in_memory,
             "input_sha256": manifest["original_input_sha256"],
             "original_input_sha256": manifest["original_input_sha256"]}), encoding="utf-8")
         values["SJARACNe.parameters"] = str(prepared)
@@ -99,11 +105,11 @@ class TestWorkflowCli(unittest.TestCase):
         evidence.write_text(json.dumps({'schema': 'sjaracne-consensus-v1', 'returncode': 0,
             'runtime': manifest['runtime'], 'parameters': manifest['scientific_options'],
             'mi_backend': manifest['mi_backend'],
+            'in_memory_consensus': in_memory,
             'prepared_settings_sha256': CLI.sha256(prepared),
             'input_sha256': manifest['original_input_sha256'],
-            'raw_hash_verification': {'requested': manifest['verify_raw_hashes'],
-                'performed': manifest['verify_raw_hashes'],
-                'method': 'sha256' if manifest['verify_raw_hashes'] else 'not-reverified'},
+            'raw_hash_verification': {'requested': verify_hashes, 'performed': verify_hashes,
+                'method': verification_method},
             'output_sha256': {name: CLI.sha256(run / name) for name in CLI.FINAL_OUTPUTS.values()}}), encoding='utf-8')
         values['SJARACNe.consensus_provenance'] = str(evidence)
         (run / "outputs.json").write_text(json.dumps(values), encoding="utf-8")
@@ -125,6 +131,8 @@ class TestWorkflowCli(unittest.TestCase):
                            "subsample_spec": "80%", "min_recurrence": 20}.items():
             self.assertEqual(job["SJARACNe." + key], value)
         self.assertEqual(job["SJARACNe.exp_file"], str(self.expression))
+        self.assertIs(job["SJARACNe.write_raw_graphs"], False)
+        self.assertEqual(job["SJARACNe.consensus_workers"], 4)
         self.assertIn("cpu = 4", (self.output / "sprocket.toml").read_text())
         record = json.loads((self.output / "sjaracne_run.json").read_text())
         self.assertEqual(record["state"], "complete")
@@ -149,6 +157,8 @@ class TestWorkflowCli(unittest.TestCase):
                 manifest = json.loads((self.output / "sjaracne_run.json").read_text())
                 self.assertEqual(manifest["mi_backend"], "cuda")
                 self.assertEqual(manifest["cuda_device"], "NVIDIA test GPU")
+                self.assertIs(manifest["in_memory_consensus"], True)
+                self.assertEqual(manifest["consensus_workers"], 1)
                 self.assertNotIn("mi_backend", manifest["scientific_options"])
                 if engine == "sprocket":
                     self.assertEqual(self.read_job()["SJARACNe.mi_backend"], "cuda")
@@ -182,6 +192,7 @@ class TestWorkflowCli(unittest.TestCase):
             ((), "requires Sprocket with --mi-backend cuda"),
             (("--engine", "cwl", "--mi-backend", "cuda"), "requires Sprocket with --mi-backend cuda"),
             (("--mi-backend", "cuda", "--verify-raw-hashes"), "requires raw adjacency files"),
+            (("--mi-backend", "cuda", "--write-raw-graphs"), "conflicts with"),
         )
         for options, error in cases:
             with self.subTest(options=options), mock.patch.object(CLI, "check_cuda") as probe, \
@@ -273,11 +284,30 @@ class TestWorkflowCli(unittest.TestCase):
                 arguments[arguments.index("-o") + 1] = str(self.output)
                 self.invoke(arguments + ["--engine", engine, "--verify-raw-hashes"])
                 job = self.read_job()
-                key = "SJARACNe.verify_raw_hashes" if engine == "sprocket" else "verify_raw_hashes"
-                self.assertIs(job[key], True)
+                prefix = "SJARACNe." if engine == "sprocket" else ""
+                self.assertIs(job[prefix + "verify_raw_hashes"], True)
+                self.assertIs(job[prefix + "write_raw_graphs"], True)
                 record = json.loads((self.output / "sjaracne_run.json").read_text())
                 self.assertIs(record["verify_raw_hashes"], True)
                 self.assertNotIn("verify_raw_hashes", record["scientific_options"])
+
+    def test_raw_graph_opt_in_preserves_scratch_selection(self):
+        scratch = self.root / "raw graph scratch"
+        for engine in ("sprocket", "cwl"):
+            with self.subTest(engine=engine):
+                self.output = self.root / engine
+                self.invoke(self.base[:-1] + [str(self.output), "--engine", engine, "--no-network-qc",
+                                             "--write-raw-graphs", "-tmp", str(scratch)])
+                prefix = "SJARACNe." if engine == "sprocket" else ""
+                self.assertIs(self.read_job()[prefix + "write_raw_graphs"], True)
+                record = json.loads((self.output / "sjaracne_run.json").read_text())
+                self.assertIs(record["in_memory_consensus"], False)
+                self.assertIs(record["write_raw_graphs"], True)
+                self.assertTrue(Path(record["engine_output_dir"]).is_relative_to(scratch))
+
+    def test_collector_limits_workers_to_local_memory_budget(self):
+        self.invoke(self.base + ["--jobs", "8", "--memory", "8 GiB", "--no-network-qc"])
+        self.assertEqual(self.read_job()["SJARACNe.consensus_workers"], 2)
 
     def test_wdl_dpi_first_accepts_hash_verification_but_legacy_cwl_rejects_it(self):
         self.invoke(self.base + ["--consensus-order", "dpi-first", "--verify-raw-hashes"])

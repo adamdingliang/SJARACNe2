@@ -305,12 +305,11 @@ class TestWdlTaskBoundaries(unittest.TestCase):
         hubs.write_bytes(b"A\r\nB\r\nA\r\nMISSING\r\n")
         return expression, hubs
 
-    def prepare(self, root, options=None, mi_backend="cpu", *, collector_batch_size=None):
+    def prepare(self, root, options=None, mi_backend="cpu", *, execution=None):
         expression, hubs = self.inputs(root)
         request = {"exp_file": str(expression), "probe_file": str(hubs),
-                   "parameters": {"network_type": "TF", **(options or {})}, "mi_backend": mi_backend}
-        if collector_batch_size is not None:
-            request.update(cuda_in_memory_consensus=True, cuda_seeds_per_task=collector_batch_size)
+                   "parameters": {"network_type": "TF", **(options or {})}, "mi_backend": mi_backend,
+                   **(execution or {})}
         fingerprint = {"native_sha256": "frozen-binary", "python_runtime": {"module.py": "frozen"}}
         if mi_backend == "cuda":
             fingerprint["native_cuda_sha256"] = "frozen-cuda-binary"
@@ -534,20 +533,22 @@ class TestWdlTaskBoundaries(unittest.TestCase):
             self.assertEqual(list(root.glob("run_*_provenance.json")), [])
             self.assertFalse(Path("adjacencies.txt").exists())
 
-    def collector_fixture(self, root):
+    def collector_fixture(self, root, mi_backend="cuda"):
         options = {"bootstrap_num": 3, "min_recurrence": 2, "dynamic_dpi": True, "dpi_href": 73}
-        _, fingerprint = self.prepare(root, options, mi_backend="cuda", collector_batch_size=2)
+        execution = ({"cuda_in_memory_consensus": True, "cuda_seeds_per_task": 2}
+                     if mi_backend == "cuda" else {"in_memory_consensus": True, "consensus_workers": 2})
+        _, fingerprint = self.prepare(root, options, mi_backend=mi_backend, execution=execution)
         return {"settings": str(root / "parameters.json"), "exp_file": str(root / "expression.exp"),
                 "probe_file": str(root / "hubs.txt"), "adjacencies": [], "run_provenance": [],
-                "cuda_in_memory_consensus": True, "cuda_seeds_per_task": 2}, fingerprint
+                **execution}, fingerprint
 
     def test_in_memory_cuda_consensus_keeps_ordered_receipts_and_final_outputs(self):
         with work_directory() as root:
             request, fingerprint = self.collector_fixture(root)
 
             def native(command, stdout, stderr, check):
-                for flag, value in (("-o", "consensus.adj"), ("-S", "1"), ("--cuda-seed-count", "3"),
-                                    ("--cuda-consensus-batch-size", "2"), ("--min-recurrence", "2"),
+                for flag, value in (("-o", "consensus.adj"), ("-S", "1"), ("--consensus-seed-count", "3"),
+                                    ("--consensus-batch-size", "2"), ("--consensus-workers", "1"), ("--min-recurrence", "2"),
                                     ("--dpi-href", "73")):
                     self.assertEqual(command[command.index(flag) + 1], value)
                 self.assertNotIn("--raw-mi", command)
@@ -594,6 +595,45 @@ class TestWdlTaskBoundaries(unittest.TestCase):
             self.assertEqual(len(evidence["output_sha256"]), 4)
             for filename, digest in evidence["output_sha256"].items():
                 self.assertEqual(WDL.sha256(Path("results") / filename), digest)
+
+    def test_cpu_collector_uses_multiple_workers_and_publishes_seed_receipts(self):
+        with work_directory() as root:
+            request, fingerprint = self.collector_fixture(root, mi_backend="cpu")
+
+            def native(command, stdout, stderr, check):
+                self.assertEqual(command[0], str(WDL.PACKAGE / "bin/sjaracne.exe"))
+                self.assertNotIn("--mi-backend", command)
+                self.assertEqual(command[command.index("--consensus-workers") + 1], "2")
+                self.assertEqual(command[command.index("--consensus-batch-size") + 1], "2")
+                for seed in (1, 2, 3):
+                    stdout.write(f"[BATCH] seed={seed}\n[COLLECTOR] seed={seed} edges=1\n")
+                    if seed in (2, 3):
+                        stdout.write(f"[COLLECTOR] checkpoint={seed}\n")
+                Path("consensus.adj").write_text(
+                    ">  Consensus input runs B 3\n>  Consensus minimum recurrence K 2\n"
+                    ">  Consensus final edges 1\n>  Consensus source rows H 2\nA\tB\t0.5\nB\n",
+                    encoding="utf-8")
+                return SimpleNamespace(returncode=0)
+
+            with mock.patch.object(WDL, "runtime_fingerprint", return_value=fingerprint), \
+                    mock.patch.object(WDL.subprocess, "run", side_effect=native) as launch:
+                with self.assertRaisesRegex(ValueError, "execution settings differ"):
+                    WDL.consensus({**request, "consensus_workers": 1})
+                launch.assert_not_called()
+                WDL.consensus(request)
+                launch.assert_called_once()
+            self.assertEqual(list(root.glob("TF_run_*.adj")), [])
+            evidence = WDL.read_json("consensus_provenance.json")
+            self.assertTrue(evidence["in_memory_consensus"])
+            self.assertEqual(evidence["consensus_workers"], 2)
+            self.assertEqual(evidence["adjacencies"], [])
+            self.assertEqual(evidence["collector_checkpoints"], [2, 3])
+            for seed in (1, 2, 3):
+                receipt = WDL.read_json(f"run_{seed:03d}_provenance.json")
+                self.assertEqual(receipt["seed"], seed)
+                self.assertEqual(receipt["mi_backend"], "cpu")
+                self.assertNotIn("cuda_device", receipt)
+                self.assertNotIn("adjacency_sha256", receipt)
 
     def test_in_memory_cuda_consensus_rejects_incomplete_or_reordered_folds(self):
         healthy = ("[BATCH] seed=1\n[COLLECTOR] seed=1 edges=1\n"

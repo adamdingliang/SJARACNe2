@@ -4,10 +4,10 @@ class: Workflow
 id: main
 label: Reconstruct a regulatory network with consensus before DPI
 doc: |
-  Prepare inputs, scatter seeded resamples to estimate significant MI edges,
-  then retain recurrent edges, average MI over supporting runs and apply DPI
-  once to the consensus graph. Finally annotate the pruned network using the
-  full expression matrix.
+  Prepare inputs, accumulate retained resample scores in memory, and retain
+  recurrent edges. Average MI over supporting runs and apply DPI once to the
+  consensus graph. Finally annotate the pruned network using the full expression
+  matrix. Set write_raw_graphs to retain the per-seed graphs for inspection.
 
   This is the public CLI's consensus-first CWL entry point. The CLI supplies
   resolved scientific_options with consensus_order set to consensus-first;
@@ -16,6 +16,7 @@ doc: |
   Use dpi_before_consensus.cwl for the historical DPI-first processing order.
 requirements:
   InlineJavascriptRequirement: {}
+  MultipleInputFeatureRequirement: {}
   ScatterFeatureRequirement: {}
   StepInputExpressionRequirement: {}
 inputs:
@@ -28,10 +29,18 @@ inputs:
     type: string
     default: cpu
     doc: Native AP-MI scoring backend for each resample, cpu or cuda
+  write_raw_graphs:
+    type: boolean
+    default: false
+    doc: Scatter resamples and retain their individual raw graphs.
+  consensus_workers:
+    type: int
+    default: 1
+    doc: CPU workers for in-memory consensus. CUDA requires one worker.
   verify_raw_hashes:
     type: boolean
     default: false
-    doc: Re-read raw graph contents to verify producer SHA-256 hashes before consensus
+    doc: Retain and re-read raw graphs to verify producer SHA-256 hashes before consensus.
   network_qc:
     type: boolean
     default: true
@@ -48,9 +57,18 @@ outputs:
   # Export scatter artifacts into the owned engine output directory so default
   # cwltool cleanup does not remove the auditable resample evidence.
   adjacencies: {type: 'File[]', outputSource: resample_and_estimate_mi/adjacency}
-  run_provenance: {type: 'File[]', outputSource: resample_and_estimate_mi/provenance}
-  native_stdout: {type: 'File[]', outputSource: resample_and_estimate_mi/native_stdout}
-  native_stderr: {type: 'File[]', outputSource: resample_and_estimate_mi/native_stderr}
+  run_provenance:
+    type: File[]
+    outputSource: [resample_and_estimate_mi/provenance, consensus_and_dpi/collected_provenance]
+    linkMerge: merge_flattened
+  native_stdout:
+    type: File[]
+    outputSource: [resample_and_estimate_mi/native_stdout, consensus_and_dpi/collected_stdout]
+    linkMerge: merge_flattened
+  native_stderr:
+    type: File[]
+    outputSource: [resample_and_estimate_mi/native_stderr, consensus_and_dpi/collected_stderr]
+    linkMerge: merge_flattened
   consensus_provenance: {type: File, outputSource: consensus_and_dpi/provenance}
   consensus_native_stdout: {type: File, outputSource: consensus_and_dpi/native_stdout}
   consensus_native_stderr: {type: File, outputSource: consensus_and_dpi/native_stderr}
@@ -69,13 +87,40 @@ steps:
       scientific_options: scientific_options
       bootstrap_num: bootstrap_num
       mi_backend: mi_backend
+      in_memory_consensus: create_resample_seeds/in_memory_consensus
+      consensus_workers: consensus_workers
     out: [expression, hubs, parameters, validation_report]
-  # Stable seeds 1..bootstrap_num identify independent resample jobs.
+  # An empty seed list skips scatter for the in-memory path. The native
+  # collector then processes the same seeds from 1 through bootstrap_num.
   create_resample_seeds:
-    label: Create deterministic resample seeds
-    run: int_to_int_array.cwl
-    in: {number: bootstrap_num}
-    out: [int_array]
+    label: Select resample storage and optional scatter seeds
+    run:
+      class: ExpressionTool
+      requirements:
+        InlineJavascriptRequirement: {}
+      inputs:
+        bootstrap_num: int
+        write_raw_graphs: boolean
+        verify_raw_hashes: boolean
+      outputs:
+        int_array: int[]
+        in_memory_consensus: boolean
+      expression: |
+        ${
+          var inMemory = !inputs.write_raw_graphs && !inputs.verify_raw_hashes;
+          var seeds = [];
+          if (!inMemory) {
+            for (var seed = 1; seed <= inputs.bootstrap_num; seed++) {
+              seeds.push(seed);
+            }
+          }
+          return {int_array: seeds, in_memory_consensus: inMemory};
+        }
+    in:
+      bootstrap_num: bootstrap_num
+      write_raw_graphs: write_raw_graphs
+      verify_raw_hashes: verify_raw_hashes
+    out: [int_array, in_memory_consensus]
   # One job per seed: sample observations, estimate MI and apply its cutoff.
   # consensus-first uses --raw-mi, so these graphs have not undergone DPI.
   resample_and_estimate_mi:
@@ -89,8 +134,7 @@ steps:
       seed: create_resample_seeds/int_array
     scatter: seed
     out: [adjacency, provenance, native_stdout, native_stderr]
-  # Wait for every seed and verify its provenance before aggregation.
-  # One C++ invocation performs K support -> supporting-run mean MI -> DPI.
+  # Fold scores directly, or verify the file-backed scatter before aggregation.
   consensus_and_dpi:
     label: Build the consensus graph and apply DPI
     run: consensus_and_dpi.cwl
@@ -102,7 +146,10 @@ steps:
       adjacencies: resample_and_estimate_mi/adjacency
       run_provenance: resample_and_estimate_mi/provenance
       verify_raw_hashes: verify_raw_hashes
-    out: [enhanced_network, network, bootstrap_info, parameter_info, provenance, native_stdout, native_stderr]
+      in_memory_consensus: create_resample_seeds/in_memory_consensus
+      consensus_workers: consensus_workers
+    out: [enhanced_network, network, bootstrap_info, parameter_info, provenance, native_stdout, native_stderr,
+          collected_provenance, collected_stdout, collected_stderr]
 
   # Run the same graph report on the final consensus for either processing order.
   report_network_qc:

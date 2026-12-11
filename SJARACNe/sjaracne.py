@@ -249,8 +249,10 @@ def build_parser():
                         help="MI scorer (default cpu). CUDA uses one local inference task at a time.")
     common.add_argument("--cuda-seeds-per-task", type=bootstrap_count,
                         help="Seeds per local CUDA batch or collector checkpoint (default 10)")
+    common.add_argument("--write-raw-graphs", action="store_true",
+                        help="Write per-seed graphs in workflow scratch instead of collecting in memory")
     common.add_argument("--cuda-in-memory-consensus", action="store_true",
-                        help="Collect CUDA seeds directly in memory before consensus in local Sprocket")
+                        help=argparse.SUPPRESS)
     common.add_argument("-M", "--apmi-null-model", choices=("pchip", "affine"), help="Current default PCHIP")
     common.add_argument("-pb", "--p-value-bootstrap", type=float, help="Current TF=.001, SIG=.0005; legacy=1e-7")
     common.add_argument("-n", "--bootstrap-num", type=bootstrap_count, help="Number of networks (default100)")
@@ -276,7 +278,7 @@ def build_parser():
     common.add_argument("--consensus-order", choices=("consensus-first", "dpi-first"),
                         help="Current default consensus-first; dpi-first retains the previous order")
     common.add_argument("--verify-raw-hashes", action="store_true",
-                        help="Re-read and verify resample SHA-256 hashes before consensus (default: metadata checks only)")
+                        help="Write raw graphs and re-read them to verify SHA-256 hashes before consensus")
     common.add_argument("--network-qc", action=argparse.BooleanOptionalAction, default=True,
                         help="Generate the final network QC HTML report and TSVs (default: enabled)")
     common.add_argument("--sprocket", default=os.environ.get("SJARACNE_SPROCKET", "sprocket"), help="Sprocket0.32.0 executable, or SJARACNE_SPROCKET")
@@ -516,7 +518,7 @@ def science_request(args):
     return {key: value for key, value in values.items() if value is not None}
 
 
-def make_cwl_job(args, parameters, expression, hubs, config):
+def make_cwl_job(args, parameters, expression, hubs, config, *, consensus_workers=1):
     """Map resolved scientific settings into the retained CWL input contract.
 
     Engine selection does not select the scientific profile. CWL's sampling and
@@ -528,6 +530,7 @@ def make_cwl_job(args, parameters, expression, hubs, config):
         expression: Resolved expression-matrix path.
         hubs: Resolved source-ID file path.
         config: Resolved ARACNe configuration directory.
+        consensus_workers: Maximum workers for in-memory inference.
 
     Returns:
         dict: CWL inputs with File and Directory objects and scientific settings.
@@ -542,7 +545,9 @@ def make_cwl_job(args, parameters, expression, hubs, config):
                 "probe_file": {"class": "File", "path": str(hubs)},
                 "aracne_config_dir": {"class": "Directory", "path": str(config)},
                 "scientific_options": parameters, "bootstrap_num": parameters["bootstrap_num"],
-                "verify_raw_hashes": verify_raw_hashes, "network_qc": network_qc, "mi_backend": mi_backend}
+                "verify_raw_hashes": verify_raw_hashes, "network_qc": network_qc, "mi_backend": mi_backend,
+                "write_raw_graphs": getattr(args, "write_raw_graphs", False) or verify_raw_hashes,
+                "consensus_workers": consensus_workers}
     if verify_raw_hashes:
         raise ValueError("--verify-raw-hashes is unavailable for CWL dpi-first; use Sprocket or consensus-first")
     job = {"exp_file": {"class": "File", "path": str(expression)},
@@ -599,7 +604,7 @@ def path_within(path, root):
 
 def publish_sprocket_outputs(engine_root, output, expected_runtime=None, expected_parameters=None, expected_inputs=None,
                              expected_verify_raw_hashes=None, *, network_qc=False, expected_mi_backend=None,
-                             expected_cuda_in_memory_consensus=False):
+                             expected_in_memory_consensus=False):
     """Validate one completed execution and copy its final files without overwrite.
 
     Every required source must resolve within this execution. When supplied,
@@ -616,7 +621,7 @@ def publish_sprocket_outputs(engine_root, output, expected_runtime=None, expecte
         expected_verify_raw_hashes: Optional requested raw-content verification policy.
         network_qc: Whether to require and publish the final network QC artifacts.
         expected_mi_backend: Optional inference backend requested by the CLI.
-        expected_cuda_in_memory_consensus: Whether the CUDA tally was requested.
+        expected_in_memory_consensus: Whether in-memory accumulation was requested.
 
     Returns:
         tuple: Engine outputs.json path and published-file paths with SHA256 hashes.
@@ -652,7 +657,9 @@ def publish_sprocket_outputs(engine_root, output, expected_runtime=None, expecte
         consensus_evidence = checked_consensus_provenance(
             consensus_path, expected_runtime, expected_parameters, prepared_path, expected_inputs,
             expected_verify_raw_hashes, expected_mi_backend=expected_mi_backend,
-            expected_cuda_in_memory_consensus=expected_cuda_in_memory_consensus)
+            expected_in_memory_consensus=expected_in_memory_consensus)
+        if expected_in_memory_consensus and outputs.get("SJARACNe.adjacencies") != []:
+            raise ValueError("In-memory consensus must publish an empty raw adjacency list")
     sources = {}
     filenames = FINAL_OUTPUTS | NETWORK_QC_OUTPUTS if network_qc else FINAL_OUTPUTS
     for key, filename in filenames.items():
@@ -683,7 +690,7 @@ def publish_sprocket_outputs(engine_root, output, expected_runtime=None, expecte
 
 def checked_consensus_provenance(path, runtime, parameters, prepared_path, expected_inputs=None,
                                  expected_verify_raw_hashes=None, *, expected_mi_backend=None,
-                                 expected_cuda_in_memory_consensus=False):
+                                 expected_in_memory_consensus=False):
     """Require successful consensus from the requested runtime and settings.
 
     Args:
@@ -694,7 +701,7 @@ def checked_consensus_provenance(path, runtime, parameters, prepared_path, expec
         expected_inputs: Optional original expression/hub hashes from CLI preflight.
         expected_verify_raw_hashes: Optional Boolean policy to bind to completion.
         expected_mi_backend: Optional inference backend requested by the CLI.
-        expected_cuda_in_memory_consensus: Whether the CUDA tally was requested.
+        expected_in_memory_consensus: Whether in-memory accumulation was requested.
 
     Returns:
         dict: Validated completion record.
@@ -705,12 +712,12 @@ def checked_consensus_provenance(path, runtime, parameters, prepared_path, expec
     if expected_verify_raw_hashes is not None and type(expected_verify_raw_hashes) is not bool:
         raise ValueError("Expected raw-hash verification policy must be a Boolean")
     value = json.loads(Path(path).read_text(encoding="utf-8"))
-    if value.get("cuda_in_memory_consensus", False) is not expected_cuda_in_memory_consensus:
+    if value.get("in_memory_consensus", value.get("cuda_in_memory_consensus", False)) is not expected_in_memory_consensus:
         raise ValueError("Consensus collection mode differs from the CLI request")
     if expected_verify_raw_hashes is not None:
         verification = value.get("raw_hash_verification")
         method = "sha256" if expected_verify_raw_hashes else "not-reverified"
-        if expected_cuda_in_memory_consensus:
+        if expected_in_memory_consensus:
             method = "not-applicable"
         expected = {"requested": expected_verify_raw_hashes, "performed": expected_verify_raw_hashes,
                     "method": method}
@@ -723,7 +730,7 @@ def checked_consensus_provenance(path, runtime, parameters, prepared_path, expec
             or value.get("runtime") != runtime or value.get("parameters") != parameters):
         raise ValueError("Consensus completion provenance differs from the requested run")
     prepared = json.loads(Path(prepared_path).read_text(encoding="utf-8"))
-    if prepared.get("cuda_in_memory_consensus", False) is not expected_cuda_in_memory_consensus:
+    if prepared.get("in_memory_consensus", prepared.get("cuda_in_memory_consensus", False)) is not expected_in_memory_consensus:
         raise ValueError("Prepared consensus collection mode differs from the CLI request")
     if expected_mi_backend is not None and (prepared.get("mi_backend", "cpu") != expected_mi_backend
                                             or value.get("mi_backend", "cpu") != expected_mi_backend):
@@ -741,7 +748,8 @@ def checked_consensus_provenance(path, runtime, parameters, prepared_path, expec
 
 
 def publish_native_cwl_outputs(engine_output, output, runtime, parameters, expected_inputs=None,
-                               expected_verify_raw_hashes=None, *, network_qc=False, expected_mi_backend=None):
+                               expected_verify_raw_hashes=None, *, network_qc=False, expected_mi_backend=None,
+                               expected_in_memory_consensus=False):
     """Validate all native-order CWL evidence before copying final outputs.
 
     Args:
@@ -753,6 +761,7 @@ def publish_native_cwl_outputs(engine_output, output, runtime, parameters, expec
         expected_verify_raw_hashes: Optional requested raw-content verification policy.
         network_qc: Whether to require and publish the final network QC artifacts.
         expected_mi_backend: Optional inference backend requested by the CLI.
+        expected_in_memory_consensus: Whether in-memory accumulation was requested.
 
     Returns:
         dict: Published network files, requested QC artifacts and their SHA-256 hashes.
@@ -764,7 +773,8 @@ def publish_native_cwl_outputs(engine_output, output, runtime, parameters, expec
     published = validate_cwl_outputs(engine_output, network_qc=network_qc)
     evidence = checked_consensus_provenance(engine_output / "consensus_provenance.json", runtime, parameters,
                                             engine_output / "parameters.json", expected_inputs,
-                                            expected_verify_raw_hashes, expected_mi_backend=expected_mi_backend)
+                                            expected_verify_raw_hashes, expected_mi_backend=expected_mi_backend,
+                                            expected_in_memory_consensus=expected_in_memory_consensus)
     for filename in FINAL_OUTPUTS.values():
         if evidence.get("output_sha256", {}).get(filename) != sha256(engine_output / filename):
             raise ValueError("Final output differs from consensus provenance: " + filename)
@@ -889,6 +899,8 @@ def main(argv=None):
             raise ValueError("--cuda-in-memory-consensus requires Sprocket with --mi-backend cuda")
         if args.cuda_in_memory_consensus and args.verify_raw_hashes:
             raise ValueError("--verify-raw-hashes requires raw adjacency files; omit it with --cuda-in-memory-consensus")
+        if args.cuda_in_memory_consensus and args.write_raw_graphs:
+            raise ValueError("--write-raw-graphs conflicts with --cuda-in-memory-consensus")
         cuda_seeds_per_task = (args.cuda_seeds_per_task or 10) if cuda_sprocket else None
         expression = normalized_input(args.exp_file, "Expression matrix")
         hubs = normalized_input(args.hub_genes, "Hub file")
@@ -903,15 +915,29 @@ def main(argv=None):
             observations = len(handle.readline().rstrip("\r\n").split("\t")) - 2
         parameters = resolve_options(science_request(args), observations)
         mi_backend = validate_mi_backend(args.mi_backend, parameters)
-        if engine == "cwl" and parameters["consensus_order"] == "dpi-first" and args.verify_raw_hashes:
+        native_order = parameters["consensus_order"] == "consensus-first"
+        if engine == "cwl" and not native_order and args.verify_raw_hashes:
             raise ValueError("--verify-raw-hashes is unavailable for CWL dpi-first; use Sprocket or consensus-first")
+        in_memory_consensus = native_order and not (args.write_raw_graphs or args.verify_raw_hashes)
+        local_jobs = 1 if args.serial or mi_backend == "cuda" else (args.jobs or 4)
+        consensus_workers = 1
+        consensus_memory = args.consensus_memory
         # A custom engine config owns its backend budget; task requests stay inputs.
         for value in (args.memory, args.prepare_memory, args.inference_memory, args.consensus_memory):
             memory_bytes(value)
         if engine == "sprocket" and args.sprocket_config is None:
-            if any(memory_bytes(value) > memory_bytes(args.memory) for value in (
+            budget = memory_bytes(args.memory)
+            if any(memory_bytes(value) > budget for value in (
                     args.prepare_memory, args.inference_memory, args.consensus_memory)):
                 raise ValueError("A task memory request exceeds the local memory scheduling budget")
+            if in_memory_consensus:
+                per_worker = memory_bytes(args.inference_memory)
+                consensus_workers = min(local_jobs, parameters["bootstrap_num"], int(budget // per_worker))
+                worker_memory = consensus_workers * per_worker
+                if worker_memory > memory_bytes(consensus_memory):
+                    consensus_memory = f"{math.ceil(worker_memory)} B"
+        if engine == "cwl" and in_memory_consensus:
+            consensus_workers = min(local_jobs, parameters["bootstrap_num"], os.cpu_count() or 1)
         tool = require_tool(args.sprocket if engine == "sprocket" else "cwltool")
         version = check_sprocket_version(tool) if engine == "sprocket" else None
         if args.sprocket_config is not None:
@@ -933,13 +959,16 @@ def main(argv=None):
               "scientific_options": parameters, "runtime": runtime, "sprocket_version": version,
               "inputs": {"expression": str(expression), "hubs": str(hubs)},
               "original_input_sha256": input_hashes, "published_outputs": {},
-              "verify_raw_hashes": args.verify_raw_hashes, "network_qc": args.network_qc, "mi_backend": mi_backend}
+              "verify_raw_hashes": args.verify_raw_hashes, "network_qc": args.network_qc, "mi_backend": mi_backend,
+              "write_raw_graphs": not in_memory_consensus, "in_memory_consensus": in_memory_consensus}
     if cuda_device is not None:
         record["cuda_device"] = cuda_device
     if cuda_seeds_per_task is not None:
         record["cuda_seeds_per_task"] = cuda_seeds_per_task
-    if args.cuda_in_memory_consensus:
-        record["cuda_in_memory_consensus"] = True
+    if in_memory_consensus:
+        record["consensus_workers"] = consensus_workers
+        if mi_backend == "cuda":
+            record["cuda_in_memory_consensus"] = True
     environment = execution_env()
     try:
         job_file = output / "sjaracne_workflow.yml"
@@ -958,26 +987,25 @@ def main(argv=None):
             job["SJARACNe.mi_backend"] = mi_backend
             if cuda_seeds_per_task is not None:
                 job["SJARACNe.cuda_seeds_per_task"] = cuda_seeds_per_task
-            if args.cuda_in_memory_consensus:
-                job["SJARACNe.cuda_in_memory_consensus"] = True
-            # Only per-task requests enter WDL; --jobs/--memory configure the engine.
-            for name in ("prepare_memory", "inference_memory", "consensus_memory"):
+            if native_order:
+                job["SJARACNe.write_raw_graphs"] = not in_memory_consensus
+                job["SJARACNe.consensus_workers"] = consensus_workers
+            for name in ("prepare_memory", "inference_memory"):
                 job["SJARACNe." + name] = getattr(args, name)
+            job["SJARACNe.consensus_memory"] = consensus_memory
             if args.sprocket_config:
                 backend_config = Path(args.sprocket_config).expanduser().resolve()
             else:
                 backend_config = output / "sprocket.toml"
-                jobs = 1 if args.serial or mi_backend == "cuda" else (args.jobs or 4)
-                backend_config.write_text(local_config(jobs, args.memory), encoding="utf-8")
+                backend_config.write_text(local_config(local_jobs, args.memory), encoding="utf-8")
             command = [tool, "--skip-config-search", "--config", str(backend_config), "run",
                        str(PACKAGE / "wdl/sjaracne.wdl"), "@" + str(job_file), "--output-dir", str(engine_root),
                        "--no-call-cache", "--disable-retries", "--show-task-stderr"]
             record["engine_configuration_sha256"] = sha256(backend_config)
         else:
-            job = make_cwl_job(args, parameters, expression, hubs, config)
+            job = make_cwl_job(args, parameters, expression, hubs, config, consensus_workers=consensus_workers)
             scratch = Path(args.tmpdir_prefix).expanduser().absolute() if args.tmpdir_prefix else output / ".cwl_tmp"
             scratch.mkdir(parents=True, exist_ok=True)
-            native_order = parameters["consensus_order"] == "consensus-first"
             cwl_output = output
             cwl_temporary = scratch
             cwl_final_temporary = None
@@ -1015,13 +1043,14 @@ def main(argv=None):
             outputs_json, published = publish_sprocket_outputs(
                 engine_root, output, runtime, parameters, input_hashes, args.verify_raw_hashes,
                 network_qc=args.network_qc, expected_mi_backend=mi_backend,
-                expected_cuda_in_memory_consensus=args.cuda_in_memory_consensus)
+                expected_in_memory_consensus=in_memory_consensus)
             record.update(engine_outputs_json=str(outputs_json), published_outputs=published)
         else:
             if parameters["consensus_order"] == "consensus-first":
                 record["published_outputs"] = publish_native_cwl_outputs(
                     cwl_output, output, runtime, parameters, input_hashes, args.verify_raw_hashes,
-                    network_qc=args.network_qc, expected_mi_backend=mi_backend)
+                    network_qc=args.network_qc, expected_mi_backend=mi_backend,
+                    expected_in_memory_consensus=in_memory_consensus)
             else:
                 record["published_outputs"] = validate_cwl_outputs(output, network_qc=args.network_qc)
         record["state"] = "complete"
