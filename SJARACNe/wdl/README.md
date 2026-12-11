@@ -203,6 +203,20 @@ scheduling reservations, not measured peaks or hard limits.
 
 The direct-WDL configuration uses two CPUs/two scatter slots and 16 GiB.
 
+### Sprocket scratch
+
+Add `-tmp "$HOME/sjaracne-scratch"` to `sjaracne local` in Bash on Linux or
+WSL. Sprocket puts each run's work files in a fresh child directory under
+that path and retains them after the run. The `-o` directory still receives
+the published network and reports. Find the scratch child in
+`engine_output_dir` in `sjaracne_run.json`.
+
+On Windows, open Ubuntu from PowerShell with `wsl.exe -d Ubuntu` and run
+the Linux command there. In WSL, keep scratch under the Linux home directory
+for faster file I/O. Use a mounted path such as `/mnt/c/Users/your-name/results`
+for `-o` if the final files should be on the Windows drive.
+[Microsoft WSL storage guidance](https://learn.microsoft.com/en-us/windows/wsl/filesystems#file-storage-and-performance-across-file-systems)
+
 ### CUDA inference
 
 Build in Linux or WSL with an NVIDIA driver and `nvcc` on `PATH`.
@@ -253,6 +267,13 @@ CUDA ran ten seeds per task on one RTX 3060.
 | BRCA100 | 27m 02s | 9m 11s | 2.95× | 1 / 0 |
 | TCGA-LUAD | 1h 29m 13s | 46m 04s | 1.94× | 2 / 4 |
 | TCGA-BLCA | 1h 13m 23s | 39m 44s | 1.85× | 3 / 3 |
+
+Moving the file-backed TCGA-LUAD run's [Sprocket scratch](#sprocket-scratch)
+from `/mnt/c` to WSL ext4 reduced wall time from 46m 04s to 34m 20s
+(1.34× faster). The estimated resampling span fell from 33m 02s to 23m 40s.
+Both final network files were byte-identical, and all 100 raw graphs matched
+after excluding their two path headers.
+[Scratch benchmark](https://github.com/adamdingliang/SJARACNe2/issues/35)
 
 The TCGA-LUAD in-memory run took 25m 06s and produced byte-identical final
 networks compared with file-backed CUDA. Peak process RSS was 1.48 GiB

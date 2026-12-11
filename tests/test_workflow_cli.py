@@ -3,6 +3,7 @@ from contextlib import ExitStack
 import importlib
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -556,14 +557,21 @@ class TestWorkflowCli(unittest.TestCase):
                 self.assertFalse((self.output / "consensus_network_ncol_.txt").exists())
 
     def test_scratch_parent_contents_survive_and_execution_uses_new_child(self):
-        scratch = self.root / "scratch"
+        scratch = self.root / "scratch with spaces"
         scratch.mkdir()
         keep = scratch / "keep"
         keep.write_text("unchanged")
-        self.invoke(self.base + ["-tmp", str(scratch)])
+        with mock.patch.dict(os.environ, {"HOME": str(self.root), "USERPROFILE": str(self.root)}):
+            result, launch = self.invoke(self.base + ["--no-network-qc", "-tmp", "~/scratch with spaces"])
+        self.assertEqual(result, 0)
         record = json.loads((self.output / "sjaracne_run.json").read_text())
-        self.assertEqual(Path(record["engine_output_dir"]).parent, scratch)
-        self.assertTrue(Path(record["engine_output_dir"]).name.startswith("sjaracne-sprocket-"))
+        engine_output = Path(record["engine_output_dir"])
+        self.assertEqual(engine_output.parent, scratch)
+        self.assertTrue(engine_output.name.startswith("sjaracne-sprocket-"))
+        command = launch.call_args.args[0]
+        self.assertEqual(Path(command[command.index("--output-dir") + 1]), engine_output)
+        for filename in CLI.FINAL_OUTPUTS.values():
+            self.assertTrue((self.output / filename).is_file(), filename)
         self.assertEqual(keep.read_text(), "unchanged")
 
     def test_version_mismatch_and_missing_tool_are_clear_errors(self):

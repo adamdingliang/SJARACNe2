@@ -211,7 +211,7 @@ sjaracne local --network-type TF -pb 0.002 --fixed-dpi \
 | `--no-network-qc` | Skip the final network QC report and metric tables. |
 | `--verify-raw-hashes` | Recompute every resample graph's SHA-256 before consensus and compare it with its producer receipt; default **off**. This is an operational check, not a scientific parameter. |
 | `--jobs 8`, `--memory "32 GiB"` | Change the local Sprocket task and memory budgets; `--serial` uses one task slot. |
-| `-tmp PATH` | Choose a scratch parent; only a fresh child is used, without deleting existing contents. |
+| `-tmp PATH` | Choose a [scratch parent](SJARACNe/wdl/README.md#sprocket-scratch) while publishing final outputs to `-o`. |
 
 Run `sjaracne local --help` for all options. The [workflow guide](SJARACNe/wdl/README.md)
 covers tolerance formulas, verification options and task resources.
@@ -227,9 +227,10 @@ SJARACNe/bin/sjaracne-cuda.exe --cuda-check
 ```
 
 Add `--mi-backend cuda` to `sjaracne local` and omit `--jobs` for a single
-GPU. Add `--cuda-in-memory-consensus` with Sprocket to avoid writing per-seed
-graphs while retaining seed provenance. The build defaults to
-`CUDA_ARCH=86` for the RTX 3060. See the [CUDA workflow guide](SJARACNe/wdl/README.md#cuda-inference)
+GPU. CUDA writes a raw graph per seed by default. With Sprocket, add
+`--cuda-in-memory-consensus` to retain seed provenance without the raw files.
+The build defaults to `CUDA_ARCH=86` for the RTX 3060. See the
+[CUDA workflow guide](SJARACNe/wdl/README.md#cuda-inference)
 for other GPUs, batch settings, and benchmarks.
 
 ### Backward compatibility
