@@ -13,6 +13,11 @@ FIXTURE = Path(__file__).resolve().parent / "fixtures" / "rank_cache"
 CUDA_EXE_ENV = "SJARACNE_TEST_CUDA_EXE"
 
 
+def load_tests(_loader, tests, _pattern):
+    # The strict CPU regression runner rejects skipped tests.
+    return tests if CUDA_EXE_ENV in os.environ else unittest.TestSuite()
+
+
 def read_adjacency(path):
     rows, edges = [], {}
     for line in path.read_text(encoding="utf-8").splitlines():
@@ -104,3 +109,73 @@ class TestNativeCudaIntegration(unittest.TestCase):
                     )
                     self.assertEqual(individual.returncode, 0, individual.stdout + individual.stderr)
                     self.assertEqual((batch / name).read_bytes(), (standalone / name).read_bytes())
+
+    def test_in_memory_consensus_matches_cuda_graph_replay(self):
+        hubs = FIXTURE / "tied_hubs.txt"
+        inputs = ["-i", str(FIXTURE / "tied_counts.exp"), "-s", str(hubs), "-l", str(hubs)]
+        infer = [*inputs, "--mi-backend", "cuda", "-u", "80%", "-N", "40", "-t", "0.05",
+                 "-S", "1", "--cuda-seed-count", "3"]
+
+        def run(command, directory):
+            result = subprocess.run(command, cwd=directory, capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return result.stdout.splitlines()
+
+        with tempfile.TemporaryDirectory() as directory:
+            raw_dir = Path(directory) / "raw"
+            collector_dir = Path(directory) / "collector"
+            raw_dir.mkdir()
+            collector_dir.mkdir()
+            run([self.cuda, *infer, "--raw-mi", "-o", "TF_run_001.adj"], raw_dir)
+            runs = [raw_dir / f"TF_run_{seed:03d}.adj" for seed in range(1, 4)]
+            manifest = raw_dir / "runs.txt"
+            manifest.write_text("".join(f"{path.name}\n" for path in runs), encoding="utf-8")
+            raw_edges = [read_adjacency(path)[1] for path in runs]
+            metadata = tuple(f">  Consensus {name} " for name in (
+                "input runs B", "minimum recurrence K", "union edges", "candidate edges",
+                "final edges", "source rows H",
+            ))
+            for epsilon in ("1", "0.25"):
+                with self.subTest(epsilon=epsilon):
+                    replay = raw_dir / f"consensus-{epsilon}.adj"
+                    collected = collector_dir / replay.name
+                    settings = ["--min-recurrence", "2", "-e", epsilon]
+                    run([self.cpu, *inputs, "--consensus-inputs", str(manifest), *settings,
+                         "-o", str(replay)], raw_dir)
+                    log = run([self.cuda, *infer, "--cuda-consensus-batch-size", "2", *settings,
+                               "-o", str(collected)], collector_dir)
+                    self.assertEqual([line for line in log if line.startswith("[COLLECTOR] seed=")], [
+                        f"[COLLECTOR] seed={seed} edges={len(edges)}"
+                        for seed, edges in enumerate(raw_edges, start=1)
+                    ])
+                    self.assertEqual([line for line in log if line.startswith("[COLLECTOR] checkpoint=")],
+                                     ["[COLLECTOR] checkpoint=2", "[COLLECTOR] checkpoint=3"])
+
+                    # Compare ordered score tokens and consensus counts at both DPI settings.
+                    replay_lines = replay.read_text(encoding="utf-8").splitlines()
+                    collected_lines = collected.read_text(encoding="utf-8").splitlines()
+                    replay_rows = [line for line in replay_lines if line and not line.startswith(">")]
+                    self.assertTrue(any("\t" in line for line in replay_rows))
+                    self.assertEqual([line for line in collected_lines if line and not line.startswith(">")],
+                                     replay_rows)
+                    reference_metadata = [line for line in replay_lines if line.startswith(metadata)]
+                    self.assertEqual(len(reference_metadata), len(metadata))
+                    self.assertEqual([line for line in collected_lines if line.startswith(metadata)],
+                                     reference_metadata)
+
+                    if epsilon == "1":
+                        scores_by_edge = {}
+                        for edges in raw_edges:
+                            for edge, mi in edges.items():
+                                scores_by_edge.setdefault(edge, []).append(mi)
+                        expected = {edge: sum(scores) / len(scores) for edge, scores in scores_by_edge.items()
+                                    if len(scores) >= 2}
+                        self.assertEqual(read_adjacency(collected)[1], expected)
+            self.assertFalse(list(collector_dir.glob("TF_run_*.adj")))
+
+            refused = subprocess.run(
+                [self.cuda, *infer, "--raw-mi", "--cuda-consensus-batch-size", "2",
+                 "-o", "TF_run_001.adj"], cwd=collector_dir, capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertFalse(list(collector_dir.glob("TF_run_*.adj")))

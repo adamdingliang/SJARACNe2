@@ -248,7 +248,9 @@ def build_parser():
     common.add_argument("--mi-backend", choices=("cpu", "cuda"), default="cpu",
                         help="MI scorer (default cpu). CUDA uses one local inference task at a time.")
     common.add_argument("--cuda-seeds-per-task", type=bootstrap_count,
-                        help="Seeds per local Sprocket CUDA task (default 10; 1 uses single-seed tasks)")
+                        help="Seeds per local CUDA batch or collector checkpoint (default 10)")
+    common.add_argument("--cuda-in-memory-consensus", action="store_true",
+                        help="Collect CUDA seeds directly in memory before consensus in local Sprocket")
     common.add_argument("-M", "--apmi-null-model", choices=("pchip", "affine"), help="Current default PCHIP")
     common.add_argument("-pb", "--p-value-bootstrap", type=float, help="Current TF=.001, SIG=.0005; legacy=1e-7")
     common.add_argument("-n", "--bootstrap-num", type=bootstrap_count, help="Number of networks (default100)")
@@ -596,7 +598,8 @@ def path_within(path, root):
 
 
 def publish_sprocket_outputs(engine_root, output, expected_runtime=None, expected_parameters=None, expected_inputs=None,
-                             expected_verify_raw_hashes=None, *, network_qc=False, expected_mi_backend=None):
+                             expected_verify_raw_hashes=None, *, network_qc=False, expected_mi_backend=None,
+                             expected_cuda_in_memory_consensus=False):
     """Validate one completed execution and copy its final files without overwrite.
 
     Every required source must resolve within this execution. When supplied,
@@ -613,6 +616,7 @@ def publish_sprocket_outputs(engine_root, output, expected_runtime=None, expecte
         expected_verify_raw_hashes: Optional requested raw-content verification policy.
         network_qc: Whether to require and publish the final network QC artifacts.
         expected_mi_backend: Optional inference backend requested by the CLI.
+        expected_cuda_in_memory_consensus: Whether the CUDA tally was requested.
 
     Returns:
         tuple: Engine outputs.json path and published-file paths with SHA256 hashes.
@@ -647,7 +651,8 @@ def publish_sprocket_outputs(engine_root, output, expected_runtime=None, expecte
             raise ValueError("Missing consensus completion provenance inside this execution")
         consensus_evidence = checked_consensus_provenance(
             consensus_path, expected_runtime, expected_parameters, prepared_path, expected_inputs,
-            expected_verify_raw_hashes, expected_mi_backend=expected_mi_backend)
+            expected_verify_raw_hashes, expected_mi_backend=expected_mi_backend,
+            expected_cuda_in_memory_consensus=expected_cuda_in_memory_consensus)
     sources = {}
     filenames = FINAL_OUTPUTS | NETWORK_QC_OUTPUTS if network_qc else FINAL_OUTPUTS
     for key, filename in filenames.items():
@@ -677,7 +682,8 @@ def publish_sprocket_outputs(engine_root, output, expected_runtime=None, expecte
 
 
 def checked_consensus_provenance(path, runtime, parameters, prepared_path, expected_inputs=None,
-                                 expected_verify_raw_hashes=None, *, expected_mi_backend=None):
+                                 expected_verify_raw_hashes=None, *, expected_mi_backend=None,
+                                 expected_cuda_in_memory_consensus=False):
     """Require successful consensus from the requested runtime and settings.
 
     Args:
@@ -688,6 +694,7 @@ def checked_consensus_provenance(path, runtime, parameters, prepared_path, expec
         expected_inputs: Optional original expression/hub hashes from CLI preflight.
         expected_verify_raw_hashes: Optional Boolean policy to bind to completion.
         expected_mi_backend: Optional inference backend requested by the CLI.
+        expected_cuda_in_memory_consensus: Whether the CUDA tally was requested.
 
     Returns:
         dict: Validated completion record.
@@ -698,10 +705,15 @@ def checked_consensus_provenance(path, runtime, parameters, prepared_path, expec
     if expected_verify_raw_hashes is not None and type(expected_verify_raw_hashes) is not bool:
         raise ValueError("Expected raw-hash verification policy must be a Boolean")
     value = json.loads(Path(path).read_text(encoding="utf-8"))
+    if value.get("cuda_in_memory_consensus", False) is not expected_cuda_in_memory_consensus:
+        raise ValueError("Consensus collection mode differs from the CLI request")
     if expected_verify_raw_hashes is not None:
         verification = value.get("raw_hash_verification")
+        method = "sha256" if expected_verify_raw_hashes else "not-reverified"
+        if expected_cuda_in_memory_consensus:
+            method = "not-applicable"
         expected = {"requested": expected_verify_raw_hashes, "performed": expected_verify_raw_hashes,
-                    "method": "sha256" if expected_verify_raw_hashes else "not-reverified"}
+                    "method": method}
         if (not isinstance(verification, dict)
                 or type(verification.get("requested")) is not bool
                 or type(verification.get("performed")) is not bool
@@ -711,6 +723,8 @@ def checked_consensus_provenance(path, runtime, parameters, prepared_path, expec
             or value.get("runtime") != runtime or value.get("parameters") != parameters):
         raise ValueError("Consensus completion provenance differs from the requested run")
     prepared = json.loads(Path(prepared_path).read_text(encoding="utf-8"))
+    if prepared.get("cuda_in_memory_consensus", False) is not expected_cuda_in_memory_consensus:
+        raise ValueError("Prepared consensus collection mode differs from the CLI request")
     if expected_mi_backend is not None and (prepared.get("mi_backend", "cpu") != expected_mi_backend
                                             or value.get("mi_backend", "cpu") != expected_mi_backend):
         raise ValueError("Consensus MI backend differs from the CLI request")
@@ -871,6 +885,10 @@ def main(argv=None):
         cuda_sprocket = engine == "sprocket" and args.mi_backend == "cuda"
         if args.cuda_seeds_per_task is not None and not cuda_sprocket:
             raise ValueError("--cuda-seeds-per-task requires Sprocket with --mi-backend cuda")
+        if args.cuda_in_memory_consensus and not cuda_sprocket:
+            raise ValueError("--cuda-in-memory-consensus requires Sprocket with --mi-backend cuda")
+        if args.cuda_in_memory_consensus and args.verify_raw_hashes:
+            raise ValueError("--verify-raw-hashes requires raw adjacency files; omit it with --cuda-in-memory-consensus")
         cuda_seeds_per_task = (args.cuda_seeds_per_task or 10) if cuda_sprocket else None
         expression = normalized_input(args.exp_file, "Expression matrix")
         hubs = normalized_input(args.hub_genes, "Hub file")
@@ -920,6 +938,8 @@ def main(argv=None):
         record["cuda_device"] = cuda_device
     if cuda_seeds_per_task is not None:
         record["cuda_seeds_per_task"] = cuda_seeds_per_task
+    if args.cuda_in_memory_consensus:
+        record["cuda_in_memory_consensus"] = True
     environment = execution_env()
     try:
         job_file = output / "sjaracne_workflow.yml"
@@ -938,6 +958,8 @@ def main(argv=None):
             job["SJARACNe.mi_backend"] = mi_backend
             if cuda_seeds_per_task is not None:
                 job["SJARACNe.cuda_seeds_per_task"] = cuda_seeds_per_task
+            if args.cuda_in_memory_consensus:
+                job["SJARACNe.cuda_in_memory_consensus"] = True
             # Only per-task requests enter WDL; --jobs/--memory configure the engine.
             for name in ("prepare_memory", "inference_memory", "consensus_memory"):
                 job["SJARACNe." + name] = getattr(args, name)
@@ -992,7 +1014,8 @@ def main(argv=None):
         if engine == "sprocket":
             outputs_json, published = publish_sprocket_outputs(
                 engine_root, output, runtime, parameters, input_hashes, args.verify_raw_hashes,
-                network_qc=args.network_qc, expected_mi_backend=mi_backend)
+                network_qc=args.network_qc, expected_mi_backend=mi_backend,
+                expected_cuda_in_memory_consensus=args.cuda_in_memory_consensus)
             record.update(engine_outputs_json=str(outputs_json), published_outputs=published)
         else:
             if parameters["consensus_order"] == "consensus-first":

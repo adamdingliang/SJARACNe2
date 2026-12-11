@@ -1,12 +1,56 @@
 #ifndef SJARACNE_CONSENSUS_H
 #define SJARACNE_CONSENSUS_H
 
+#include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 #include "param.h"
 
 class Microarray_Set;
 class Matrix;
+
+/**
+ * Accumulate one supporting weight per directed edge per seed, in seed order.
+ * Both native raw-graph ingestion and in-memory CUDA consensus use this tally.
+ * A failed addition may leave partial state. Abandon this accumulator on error.
+ */
+class ConsensusAccumulator
+{
+public:
+   ConsensusAccumulator(std::size_t geneCount, const std::vector<int>& sources);
+
+   // Consume an unpruned graph in the original expression marker index space.
+   // Seed numbering starts at 1. Return the number of supporting edges read.
+   std::uint64_t addSeed(const Matrix& matrix, int seed);
+
+   // Build the K-selected graph and release the dense tally before DPI.
+   void finish(Microarray_Set& data, Matrix& matrix, Parameter& parameters);
+
+   std::size_t bytes() const { return accumulatorBytes; }
+
+private:
+   struct Row
+   {
+      explicit Row(std::size_t genes) : sums(genes, 0.0), counts(genes, 0) { }
+      std::vector<double> sums;
+      std::vector<std::uint32_t> counts;
+      void release();
+   };
+
+   bool addEdge(std::size_t source, int target, double mi);
+
+   const std::size_t geneCount;
+   const std::vector<int> sources;
+   std::vector<Row> rows;
+   std::size_t accumulatorBytes = 0;
+   std::size_t completedSeeds = 0;
+   bool finished = false;
+
+   friend std::vector<std::string> buildConsensusFromManifest(
+      Microarray_Set& data, const std::vector<int>& sources, Matrix& matrix,
+      Parameter& parameters);
+};
 
 /**
  * Build the directed, K-supported mean-MI graph for the caller's final DPI pass.

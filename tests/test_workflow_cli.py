@@ -176,6 +176,22 @@ class TestWorkflowCli(unittest.TestCase):
                     self.invoke(self.base + ["--cuda-seeds-per-task", "10", "--no-network-qc", *options])
                 self.assertFalse(self.output.exists())
 
+    def test_in_memory_cuda_consensus_rejects_incompatible_options_before_launch(self):
+        cases = (
+            ((), "requires Sprocket with --mi-backend cuda"),
+            (("--engine", "cwl", "--mi-backend", "cuda"), "requires Sprocket with --mi-backend cuda"),
+            (("--mi-backend", "cuda", "--verify-raw-hashes"), "requires raw adjacency files"),
+        )
+        for options, error in cases:
+            with self.subTest(options=options), mock.patch.object(CLI, "check_cuda") as probe, \
+                    mock.patch.object(CLI.sys, "stderr", io.StringIO()) as stderr:
+                with self.assertRaises(SystemExit):
+                    self.invoke(self.base + ["--cuda-in-memory-consensus", "--no-network-qc", *options],
+                                callback=lambda command: self.fail("engine launched"))
+                self.assertIn(error, stderr.getvalue())
+                probe.assert_not_called()
+                self.assertFalse(self.output.exists())
+
     def test_cuda_workflow_rejects_unsupported_order_and_scheduler_options_early(self):
         cases = (("--consensus-order", "dpi-first"), ("--jobs", "2"),
                  ("--sprocket-config", "custom.toml"))

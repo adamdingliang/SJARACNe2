@@ -605,7 +605,7 @@ void Matrix::write(const Microarray_Set& data, const std::vector<int>& ids,
 
    // These files are either consensus inputs or its final numerical result;
    // rounding their MI would change subsequent means or DPI comparisons.
-   const bool completePrecision = p.rawMi || !p.consensusInputs.empty();
+   const bool completePrecision = p.rawMi || p.writesConsensus();
    std::string writePath = p.outfile;
    // Keep the final pathname untouched while the new-mode file is written.
    // A sibling temporary stays on the destination filesystem for rename.
@@ -680,7 +680,7 @@ void Matrix::write(const Microarray_Set& data, const std::vector<int>& ids,
    }
    // Record distinct directed union edges, K-selected candidates and final
    // post-DPI edges separately; they describe different stages of the graph.
-   if (!p.consensusInputs.empty())
+   if (p.writesConsensus())
    {
       out << ">  Consensus input runs B " << p.consensusRuns << std::endl;
       out << ">  Consensus minimum recurrence K " << p.minRecurrence << std::endl;
@@ -688,7 +688,8 @@ void Matrix::write(const Microarray_Set& data, const std::vector<int>& ids,
       out << ">  Consensus candidate edges " << p.consensusCandidateEdges << std::endl;
       out << ">  Consensus final edges " << dpiEdgeStatistics(ids).postEdges << std::endl;
       out << ">  Consensus MI aggregation supporting-run arithmetic mean" << std::endl;
-      out << ">  Consensus input manifest " << p.consensusInputs << std::endl;
+      if (!p.consensusInputs.empty())
+         out << ">  Consensus input manifest " << p.consensusInputs << std::endl;
       out << ">  Consensus source rows H " << sourceRowCount() << std::endl;
       if (!p.dynamicDpi)
          out << ">  DPI epsilon binary64 " << p.eps << std::endl;

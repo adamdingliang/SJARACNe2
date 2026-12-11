@@ -15,7 +15,7 @@ from gene expression data. It builds transcription factor (TF) and signaling
 [Inputs](#inputs) · [Configuration](#configuration) ·
 [Outputs](#outputs) · [Documentation](#documentation) · [Citation](#citation)
 
-> The tagged [SJARACNe2 v0.4.1](https://github.com/adamdingliang/SJARACNe2/releases/tag/v0.4.1) release is CPU-only. For CUDA, use the [feature branch setup](#optional-cuda-inference).
+> [SJARACNe2 v0.4.1](https://github.com/adamdingliang/SJARACNe2/releases/tag/v0.4.1) is CPU-only. [CUDA inference](#optional-cuda-inference) is available on `develop`.
 
 ## Features
 
@@ -218,62 +218,19 @@ covers tolerance formulas, verification options and task resources.
 
 ### Optional CUDA inference
 
-CUDA inference is available on `feat/cuda-mi-backend`. Run the commands in
-Linux or WSL with the prerequisites above, a compatible NVIDIA driver and
-`nvcc` on `PATH`. `uv sync` installs the CPU build and Python dependencies.
-The separate Make target builds the CUDA executable.
+Clone `develop` and follow the source install above. In Linux or WSL
+with an NVIDIA driver and `nvcc` on `PATH`, build and check CUDA:
 
 ```bash
-git clone --branch feat/cuda-mi-backend --depth 1 https://github.com/adamdingliang/SJARACNe2.git SJARACNe2-cuda
-cd SJARACNe2-cuda
-uv sync --locked --python 3.11
 make -C SJARACNe cuda
 SJARACNe/bin/sjaracne-cuda.exe --cuda-check
-
-uv run --locked --no-sync --python 3.11 sjaracne local --network-type TF --mi-backend cuda \
-  -e tests/inputs/BRCA100.exp -g tests/inputs/BRCA100_TF.txt \
-  -o results/brca100_tf_cuda_check -n 2 -k 1
 ```
 
-The Make target defaults to `CUDA_ARCH=86` for the RTX 3060. Pass
-`CUDA_ARCH=80` for A100, `90` for H100 or H200, `100` for B200, or `120`
-for the RTX 5070 Laptop GPU. Blackwell targets require CUDA Toolkit 12.8
-or later. The workflow benchmarks below used the RTX 3060. The other
-targets were checked by compiling the kernel.
-[CUDA architectures](https://developer.nvidia.com/cuda/gpus) · [CUDA 12.8 release notes](https://docs.nvidia.com/cuda/archive/12.8.0/cuda-toolkit-release-notes/)
-
-CPU is the default MI backend. CUDA uses 256 blocks of 128 threads,
-eight lanes per pair, FP32 MI scoring and FP64 partition decisions.
-It uses the same seeded sampling, rank construction and MI cutoff as CPU.
-Small score differences can change cutoff or DPI decisions. The CUDA workflow
-supports the current consensus-first profile. Local WDL/Sprocket groups 10
-seeds into each CUDA task by default. Each task processes its seeds sequentially
-in one native process and writes an adjacency and provenance record per seed.
-Use `--cuda-seeds-per-task 1` for one process per seed or supply a different
-batch size. The CLI schedules one CUDA task at a time on the selected GPU.
-Consensus, DPI and QC run on the CPU. A CUDA request fails if the executable
-or device is unavailable.
-
-For local consensus-first CWL, install the CWL extra and add `--engine cwl`
-to the CUDA invocation. The CLI also serializes the CWL resample tasks.
-See [direct WDL scheduling](SJARACNe/wdl/README.md) for saved Sprocket jobs.
-
-#### CUDA workflow benchmarks
-
-These local WSL2 TF runs each used 100 resamples, K=20, consensus-first DPI
-and network QC. CPU used four concurrent single-threaded jobs. CUDA used
-one RTX 3060 and 10 seeds per task. Times cover the complete workflow. Edge
-counts in the last column are directed edges exclusive to each backend
-after DPI.
-
-| Dataset | CPU | CUDA | Speedup | CPU-only / CUDA-only edges |
-| --- | ---: | ---: | ---: | ---: |
-| BRCA100 | 27m 02s | 9m 11s | 2.95× | 1 / 0 |
-| TCGA-LUAD | 1h 29m 13s | 46m 04s | 1.94× | 2 / 4 |
-| TCGA-BLCA | 1h 13m 23s | 39m 44s | 1.85× | 3 / 3 |
-
-See the [standalone AP-MI experiments](tools/apmi_cuda/README.md) for kernel
-timings, precision comparisons and alternative lane counts.
+Add `--mi-backend cuda` to `sjaracne local` and omit `--jobs` for a single
+GPU. Add `--cuda-in-memory-consensus` with Sprocket to avoid writing per-seed
+graphs while retaining seed provenance. The build defaults to
+`CUDA_ARCH=86` for the RTX 3060. See the [CUDA workflow guide](SJARACNe/wdl/README.md#cuda-inference)
+for other GPUs, batch settings, and benchmarks.
 
 ### Backward compatibility
 

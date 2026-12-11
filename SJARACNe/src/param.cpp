@@ -66,11 +66,20 @@ void checkParameter(Parameter &p)
 
    // Recurrence belongs to graph aggregation, not per-resample inference.
    // Its default may remain present in Parameter without selecting that mode;
-   // only an explicitly supplied cutoff requires a consensus manifest.
-   if (p.minRecurrenceSpecified && p.consensusInputs.empty())
-      throw std::string("Option '--min-recurrence' requires '--consensus-inputs'.");
+   // only an explicitly supplied cutoff requires one of the consensus modes.
+   if (p.minRecurrenceSpecified && !p.writesConsensus())
+      throw std::string("Option '--min-recurrence' requires '--consensus-inputs' or '--cuda-consensus-batch-size'.");
    if (p.minRecurrence < 1)
       throw std::string("Minimum recurrence must be a positive integer.");
+   if (p.cudaConsensusBatchSize != 0)
+   {
+      if (!p.cudaMi || p.cudaSeedCount == 0 || p.rawMi || p.seed != 1 ||
+          p.subnetfile.empty() || p.annotfile.empty())
+         throw std::string("Option '--cuda-consensus-batch-size' requires '--mi-backend cuda', "
+                           "'--cuda-seed-count', seed 1, and '-s' and '-l' source lists. Omit '--raw-mi'.");
+      if (p.minRecurrence > p.cudaSeedCount)
+         throw std::string("Minimum recurrence exceeds the number of collected CUDA seeds.");
+   }
    if (!std::isfinite(p.dpiOffset) || p.dpiOffset < 0.0 || p.dpiOffset >= 1.0)
       throw std::string("Dynamic DPI '--dpi-offset' must be finite and in [0,1).");
    // Raw output is the resample/consensus handoff format: every matched source
