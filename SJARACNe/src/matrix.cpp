@@ -43,6 +43,9 @@
 #include <unistd.h>
 #endif
 #include "util.h"
+#ifdef SJARACNE_ENABLE_CUDA
+#include "cuda/apmi_cuda.h"
+#endif
 
 int maxNpar = 0; // maximum observed value of npar
 
@@ -602,7 +605,7 @@ void Matrix::write(const Microarray_Set& data, const std::vector<int>& ids,
 
    // These files are either consensus inputs or its final numerical result;
    // rounding their MI would change subsequent means or DPI comparisons.
-   const bool completePrecision = p.rawMi || !p.consensusInputs.empty();
+   const bool completePrecision = p.rawMi || p.writesConsensus();
    std::string writePath = p.outfile;
    // Keep the final pathname untouched while the new-mode file is written.
    // A sibling temporary stays on the destination filesystem for rename.
@@ -677,7 +680,7 @@ void Matrix::write(const Microarray_Set& data, const std::vector<int>& ids,
    }
    // Record distinct directed union edges, K-selected candidates and final
    // post-DPI edges separately; they describe different stages of the graph.
-   if (!p.consensusInputs.empty())
+   if (p.writesConsensus())
    {
       out << ">  Consensus input runs B " << p.consensusRuns << std::endl;
       out << ">  Consensus minimum recurrence K " << p.minRecurrence << std::endl;
@@ -685,7 +688,8 @@ void Matrix::write(const Microarray_Set& data, const std::vector<int>& ids,
       out << ">  Consensus candidate edges " << p.consensusCandidateEdges << std::endl;
       out << ">  Consensus final edges " << dpiEdgeStatistics(ids).postEdges << std::endl;
       out << ">  Consensus MI aggregation supporting-run arithmetic mean" << std::endl;
-      out << ">  Consensus input manifest " << p.consensusInputs << std::endl;
+      if (!p.consensusInputs.empty())
+         out << ">  Consensus input manifest " << p.consensusInputs << std::endl;
       out << ">  Consensus source rows H " << sourceRowCount() << std::endl;
       if (!p.dynamicDpi)
          out << ">  DPI epsilon binary64 " << p.eps << std::endl;
@@ -2349,31 +2353,116 @@ static void BuildRankCache(const Microarray_Set& data, int maNum,
    }
 }
 
+#ifdef SJARACNE_APMI_BENCH_CAPTURE
+static void captureRankRowMap(const char* path, const Microarray_Set& data,
+                               int controlId, const std::vector<int>& ids,
+                               const std::vector<int>& rankRows)
+{
+   std::ofstream out;
+   out.exceptions(std::ios::failbit | std::ios::badbit);
+   out.open(path);
+   for (std::size_t marker = 0; marker < rankRows.size(); ++marker)
+      if (rankRows[marker] >= 0)
+         out << "rank\t" << rankRows[marker] << '\t'
+             << data.markerset[marker].accnum.substr(1) << '\n';
+
+   const auto writeSource = [&](int marker) {
+      if (rankRows[marker] < 0)
+         throw std::runtime_error("AP-MI capture encountered a source without ranks.");
+      out << "source\t" << rankRows[marker] << '\t'
+          << data.markerset[marker].accnum.substr(1) << '\n';
+   };
+   if (ids.empty())
+   {
+      for (std::size_t marker = 0; marker < rankRows.size(); ++marker)
+         if (static_cast<int>(marker) != controlId && data.markerset[marker].isActive)
+            writeSource(static_cast<int>(marker));
+   }
+   else
+   {
+      for (int marker : ids)
+         if (marker != controlId)
+            writeSource(marker);
+   }
+   out.close();
+}
+
+static void captureRankCache(const char* path, const Microarray_Set& data,
+                             int maNum, int nparLimit, double threshold,
+                             double noise2, int controlId, const std::vector<int>& ids,
+                             const std::vector<int>& rankRows,
+                             const std::vector<int>& rankCache)
+{
+   static_assert(sizeof(int) == 4 && sizeof(double) == 8 &&
+                 std::numeric_limits<double>::is_iec559,
+                 "AP-MI capture requires 32-bit int and binary64.");
+   const std::uint32_t endianCheck = 1;
+   if (*reinterpret_cast<const unsigned char*>(&endianCheck) != 1)
+      throw std::runtime_error("AP-MI capture requires a little-endian host.");
+
+   std::uint64_t pairLimit = std::numeric_limits<std::uint64_t>::max();
+   if (const char* setting = std::getenv("SJARACNE_APMI_CAPTURE_PAIRS"))
+   {
+      const std::string value(setting);
+      if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos ||
+          (pairLimit = std::stoull(value)) == 0)
+         throw std::runtime_error("SJARACNE_APMI_CAPTURE_PAIRS must be a positive integer.");
+   }
+
+   std::ofstream out;
+   out.exceptions(std::ios::failbit | std::ios::badbit);
+   out.open(path, std::ios::binary);
+   const std::uint32_t observations = maNum;
+   const std::uint32_t rows = rankCache.size() / observations;
+   const std::uint32_t partitions = nparLimit;
+   std::uint64_t pairCount = 0;
+   // The benchmark file uses packed fields, not the layout of a C++ struct.
+   out.write("APMICAP1", 8);
+   out.write(reinterpret_cast<const char*>(&observations), sizeof(observations));
+   out.write(reinterpret_cast<const char*>(&rows), sizeof(rows));
+   out.write(reinterpret_cast<const char*>(&partitions), sizeof(partitions));
+   const auto pairCountOffset = out.tellp();
+   out.write(reinterpret_cast<const char*>(&pairCount), sizeof(pairCount));
+   out.write(reinterpret_cast<const char*>(&threshold), sizeof(threshold));
+   out.write(reinterpret_cast<const char*>(&noise2), sizeof(noise2));
+   if (!rankCache.empty())
+      out.write(reinterpret_cast<const char*>(rankCache.data()), rankCache.size() * sizeof(int));
+
+   // Match createEdgeMatrix, computeOneRow, and calculateMI in sweep order.
+   const bool allPairs = ids.empty();
+   const int markers = data.markerset.size();
+   const int sources = allPairs ? markers : ids.size();
+   for (int i = 0; i < sources && pairCount < pairLimit; ++i)
+   {
+      const int hub = allPairs ? i : ids[i];
+      if (hub == controlId || (allPairs && !data.markerset[hub].isActive))
+         continue;
+      for (int target = allPairs ? hub + 1 : 0; target < markers && pairCount < pairLimit; ++target)
+      {
+         if (target == controlId || !data.markerset[target].isActive || data.isSameGene(hub, target))
+            continue;
+         if (rankRows[hub] < 0 || rankRows[target] < 0)
+            throw std::runtime_error("AP-MI capture encountered an uncached marker rank.");
+         const std::uint32_t pair[] = {
+            static_cast<std::uint32_t>(rankRows[hub]),
+            static_cast<std::uint32_t>(rankRows[target])
+         };
+         out.write(reinterpret_cast<const char*>(pair), sizeof(pair));
+         ++pairCount;
+      }
+   }
+   out.seekp(pairCountOffset);
+   out.write(reinterpret_cast<const char*>(&pairCount), sizeof(pairCount));
+   out.close();
+   std::cout << "[AP-MI capture] Wrote " << pairCount << " pairs to " << path << std::endl;
+}
+#endif
+
 //------------------------------------------------------------------------------------
 
-double Microarray_Set::calculateMI(int maNum, int probeId1, int probeId2,
-                                   double threshold, double noise2, int nparLimit,
-                                   const std::vector<int>& rankCache,
-                                   const std::vector<int>& rankRows,
-                                   AdaptivePartitionWorkspace& workspace) const
+double Microarray_Set::finalizeMI(double mi, int pairMaxNpar, int maNum, int probeId1,
+                                 int probeId2, double threshold, double noise2) const
 {
-   // compute mutual information between two gene expression vectors;
-   // zero is returned if there is no connection
-
-   if (isSameGene(probeId1, probeId2))
-      return 0.0;
-
-   if (rankRows[probeId1] < 0 || rankRows[probeId2] < 0)
-      throw std::string("Internal error: MI requested for an uncached marker rank.");
-
-   std::size_t offset1 = static_cast<std::size_t>(rankRows[probeId1]) * maNum;
-   std::size_t offset2 = static_cast<std::size_t>(rankRows[probeId2]) * maNum;
-
-   int pairMaxNpar = 1;
-   double mi = computeAdaptivePartitionMI(&rankCache[offset1], &rankCache[offset2],
-                                          maNum, nparLimit, workspace,
-                                          &pairMaxNpar);
-
    if (pairMaxNpar > maxNpar)
       maxNpar = pairMaxNpar;
 
@@ -2417,46 +2506,24 @@ double Microarray_Set::calculateMI(int maNum, int probeId1, int probeId2,
 
 //------------------------------------------------------------------------------------
 
-void Microarray_Set::computeOneRow(int maNum, Matrix& matrix, double threshold,
-                                   int row_idx, int numMarkers, int controlId,
-                                   bool half_matrix, bool symmetric, double noise2,
-                                   int nparLimit,
-                                   const std::vector<int>& rankCache,
-                                   const std::vector<int>& rankRows,
-                                   AdaptivePartitionWorkspace& workspace) const
-{
-   // this function computes one row of the adjacency matrix; it is called by
-   // createEdgeMatrix(); note that since the adjacency matrix is symmetric,
-   // only the upper right triangle is computed; so here this function computes only
-   // the "upper right triangle" of the row
-
-   for (int j = (half_matrix ? row_idx + 1 : 0); j < numMarkers; j++)
-      if (j != controlId && markerset[j].isActive)
-      {
-         double edge = calculateMI(maNum, row_idx, j, threshold, noise2, nparLimit,
-                                   rankCache, rankRows, workspace);
-         if (edge != 0.0)
-            matrix.addNode(row_idx, j, edge, symmetric);
-      }
-}
-
-//------------------------------------------------------------------------------------
-
 void Microarray_Set::createEdgeMatrix(int maNum, Matrix& matrix, double threshold,
                                       int controlId, double noise2, int nparLimit,
                                       const std::vector<int>& ids,
-                                      const std::vector<int> *arrays) const
+                                      const std::vector<int> *arrays, bool useCuda,
+                                      std::unique_ptr<apmi_cuda::CudaResampleScorer> *cudaCache) const
 {
    // if controlId == -1, there is no constraint (use all arrays to compute the
    // mutual information; if ids.size == 0, all genes will be computed; otherwise,
    // only selected genes will be computed; arrays points to a vector of array ids
    // used for mutual information computation
 
+   maxNpar = 0; // reset the diagnostic for each reconstruction in a CUDA batch
    std::time_t t1, t2;
    std::time(&t1); // get a timestamp to assess how much time this will take
 
+   const bool symmetric = ids.empty();
    int numMarkers = markerset.size();
-   int count      = (ids.size() == 0 ? numMarkers : ids.size());
+   int count      = (symmetric ? numMarkers : ids.size());
    int step       = std::ceil(0.1 * count);
 
    matrix.adjacencyRowsPresent.assign(numMarkers, false);
@@ -2464,7 +2531,7 @@ void Microarray_Set::createEdgeMatrix(int maNum, Matrix& matrix, double threshol
    std::vector<bool> markersNeeded(numMarkers, false);
    bool hasSource = false;
 
-   if (ids.size() == 0)
+   if (symmetric)
    {
       for (int marker = 0; marker < numMarkers; marker++)
          if (marker != controlId && markerset[marker].isActive)
@@ -2516,7 +2583,18 @@ void Microarray_Set::createEdgeMatrix(int maNum, Matrix& matrix, double threshol
              << " observations in " << std::difftime(t2, t1) << " seconds ("
              << rankCacheMiB << " MiB)." << std::endl;
 
-   if (hasSource)
+#ifdef SJARACNE_APMI_BENCH_CAPTURE
+   if (const char* path = std::getenv("SJARACNE_APMI_CAPTURE"))
+   {
+      captureRankCache(path, *this, maNum, nparLimit, threshold, noise2, controlId,
+                       ids, rankRows, rankCache);
+      if (const char* mapPath = std::getenv("SJARACNE_APMI_CAPTURE_MAP"))
+         captureRankRowMap(mapPath, *this, controlId, ids, rankRows);
+      std::exit(EXIT_SUCCESS);
+   }
+#endif
+
+   if (hasSource && !useCuda)
       try
       {
          workspace.initialize(maNum, nparLimit);
@@ -2536,47 +2614,110 @@ void Microarray_Set::createEdgeMatrix(int maNum, Matrix& matrix, double threshol
          throw s.str();
       }
 
-   if (ids.size() == 0) // all genes will be computed
+   const auto addEdge = [&](int source, int target, double mi, int peak)
    {
-      matrix.createEntries(count);
+      double edge = finalizeMI(mi, peak, maNum, source, target, threshold, noise2);
+      if (edge != 0.0)
+         matrix.addNode(source, target, edge, symmetric);
+   };
 
-      for (int i = 0; i < count; i++)
+#ifdef SJARACNE_ENABLE_CUDA
+   // CUDA tiles hold compact rank indices. Translate only the returned scores
+   // back to marker IDs, retaining the shared traversal and insertion order.
+   std::unique_ptr<apmi_cuda::CudaResampleScorer> localCuda;
+   auto& cuda = cudaCache == NULL ? localCuda : *cudaCache;
+   std::vector<int> markerByRank;
+   std::vector<apmi_cuda::Pair> pairs;
+   std::vector<apmi_cuda::Result> results;
+   const auto flushCuda = [&]()
+   {
+      if (pairs.empty())
+         return;
+      cuda->score(pairs, results);
+      for (std::size_t i = 0; i < pairs.size(); ++i)
       {
-         if (i != controlId && markerset[i].isActive)
-          {
-             matrix.markAdjacencyRow(i);
-             computeOneRow(maNum, matrix, threshold, i, numMarkers, controlId,
-                           true, true, noise2, nparLimit, rankCache, rankRows,
-                           workspace);
-          }
-
-         if ((i + 1) % step == 0)
+         const auto& result = results[i];
+         int source = markerByRank[pairs[i].x];
+         int target = markerByRank[pairs[i].y];
+         if (result.status == apmi_cuda::Status::overflow)
          {
-            std::time(&t2);
-            std::cout << 10 * (i + 1) / step << "%, time: "
-                      << std::difftime(t2, t1) << std::endl;
+            std::ostringstream message;
+            message << "Exceeded npar limit! CUDA edge " << markerset[source].accnum.substr(1)
+                    << " -> " << markerset[target].accnum.substr(1) << ".";
+            throw message.str();
+         }
+         addEdge(source, target, result.score, result.peak);
+      }
+      pairs.clear();
+   };
+   if (useCuda && hasSource)
+   {
+      if (cuda)
+         cuda->uploadRanks(rankCache);
+      else
+         cuda = std::make_unique<apmi_cuda::CudaResampleScorer>(rankCache, maNum, nparLimit);
+      markerByRank.resize(numRankedMarkers);
+      for (int marker = 0; marker < numMarkers; ++marker)
+         if (rankRows[marker] >= 0)
+            markerByRank[rankRows[marker]] = marker;
+      pairs.reserve(apmi_cuda::CudaResampleScorer::tilePairs);
+   }
+#else
+   (void)cudaCache;
+   if (useCuda)
+      throw std::string("CUDA is unavailable in this build.");
+#endif
+
+   if (symmetric)
+      matrix.createEntries(count);
+   for (int i = 0; i < count; ++i)
+   {
+      int source = symmetric ? i : ids[i];
+      const bool includeSource = source != controlId && (!symmetric || markerset[source].isActive);
+      if (includeSource)
+      {
+         while (matrix.nmv.size() <= static_cast<std::size_t>(source))
+            matrix.nmv.push_back(AdjacencyRow());
+         matrix.markAdjacencyRow(source);
+         // Full-gene output inserts both directions from the upper triangle.
+         // Selected sources emit directed rows and may themselves be inactive.
+         for (int target = symmetric ? source + 1 : 0; target < numMarkers; ++target)
+         {
+            if (target == controlId || !markerset[target].isActive || isSameGene(source, target))
+               continue;
+
+            int sourceRank = rankRows[source];
+            int targetRank = rankRows[target];
+            if (sourceRank < 0 || targetRank < 0)
+               throw std::string("Internal error: MI requested for an uncached marker rank.");
+#ifdef SJARACNE_ENABLE_CUDA
+            if (useCuda)
+            {
+               pairs.push_back({static_cast<std::uint32_t>(sourceRank),
+                                static_cast<std::uint32_t>(targetRank)});
+               if (pairs.size() == apmi_cuda::CudaResampleScorer::tilePairs)
+                  flushCuda();
+               continue;
+            }
+#endif
+            const int* left = rankCache.data() + static_cast<std::size_t>(sourceRank) * maNum;
+            const int* right = rankCache.data() + static_cast<std::size_t>(targetRank) * maNum;
+            int peak = 1;
+            double mi = computeAdaptivePartitionMI(left, right, maNum, nparLimit, workspace, &peak);
+            addEdge(source, target, mi, peak);
          }
       }
+      if ((symmetric || includeSource) && (i + 1) % step == 0)
+      {
+         std::time(&t2);
+         std::cout << 10 * (i + 1) / step << "%, time: "
+                   << std::difftime(t2, t1) << std::endl;
+      }
    }
-   else // only selected genes will be computed
-      for (int i = 0; i < count; i++)
-         if (ids[i] != controlId)
-         {
-            while (matrix.nmv.size() <= ids[i])
-               matrix.nmv.push_back(AdjacencyRow());
 
-            matrix.markAdjacencyRow(ids[i]);
-            computeOneRow(maNum, matrix, threshold, ids[i], numMarkers, controlId,
-                          false, false, noise2, nparLimit, rankCache, rankRows,
-                          workspace);
-
-            if ((i + 1) % step == 0)
-            {
-               std::time(&t2);
-               std::cout << 10 * (i + 1) / step << "%, time: "
-                         << std::difftime(t2, t1) << std::endl;
-            }
-         }
+#ifdef SJARACNE_ENABLE_CUDA
+   flushCuda();
+#endif
 
    matrix.compactRows();
 

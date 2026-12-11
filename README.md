@@ -15,7 +15,7 @@ from gene expression data. It builds transcription factor (TF) and signaling
 [Inputs](#inputs) · [Configuration](#configuration) ·
 [Outputs](#outputs) · [Documentation](#documentation) · [Citation](#citation)
 
-> Install [SJARACNe2 v0.4.0](https://github.com/adamdingliang/SJARACNe2/releases/tag/v0.4.0) from the tagged source below.
+> [SJARACNe2 v0.4.1](https://github.com/adamdingliang/SJARACNe2/releases/tag/v0.4.1) is CPU-only. [CUDA inference](#optional-cuda-inference) is available on `develop`.
 
 ## Features
 
@@ -66,7 +66,7 @@ manager. Install Sprocket separately as described above.
 The committed `uv.lock` pins dependencies. In a Linux or WSL terminal:
 
 ```bash
-git clone --branch v0.4.0 --depth 1 https://github.com/adamdingliang/SJARACNe2.git
+git clone --branch v0.4.1 --depth 1 https://github.com/adamdingliang/SJARACNe2.git
 cd SJARACNe2
 
 uv sync --locked --python 3.11
@@ -215,6 +215,22 @@ sjaracne local --network-type TF -pb 0.002 --fixed-dpi \
 
 Run `sjaracne local --help` for all options. The [workflow guide](SJARACNe/wdl/README.md)
 covers tolerance formulas, verification options and task resources.
+
+### Optional CUDA inference
+
+Clone `develop` and follow the source install above. In Linux or WSL
+with an NVIDIA driver and `nvcc` on `PATH`, build and check CUDA:
+
+```bash
+make -C SJARACNe cuda
+SJARACNe/bin/sjaracne-cuda.exe --cuda-check
+```
+
+Add `--mi-backend cuda` to `sjaracne local` and omit `--jobs` for a single
+GPU. Add `--cuda-in-memory-consensus` with Sprocket to avoid writing per-seed
+graphs while retaining seed provenance. The build defaults to
+`CUDA_ARCH=86` for the RTX 3060. See the [CUDA workflow guide](SJARACNe/wdl/README.md#cuda-inference)
+for other GPUs, batch settings, and benchmarks.
 
 ### Backward compatibility
 

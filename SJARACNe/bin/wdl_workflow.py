@@ -11,6 +11,7 @@ import importlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -21,6 +22,11 @@ from ..workflow_options import OPTION_NAMES, integer, resolve_options
 
 PACKAGE = Path(__file__).resolve().parents[1]
 SCHEMA = "sjaracne-wdl-parameters-v3"
+CUDA_DEVICE_PREFIX = "[MI] CUDA device: "
+CUDA_CONFIGURATION = {"lanes_per_pair": 8, "score_precision": "fp32", "split_precision": "fp64"}
+CUDA_BATCH_SEED_PREFIX = "[BATCH] seed="
+COLLECTOR_PREFIX = "[COLLECTOR] "
+COLLECTOR_SEED = re.compile(r"\[COLLECTOR\] seed=([1-9][0-9]*) edges=([0-9]+)")
 
 
 def sha256(path):
@@ -115,12 +121,55 @@ def normalize_lf(source, destination):
         output.write(pending.replace(b"\r", b"\n"))
 
 
-def runtime_fingerprint(config_dir=None):
+def validate_mi_backend(backend, parameters):
+    """Validate the MI backend independently of the scientific settings."""
+    if backend not in ("cpu", "cuda"):
+        raise ValueError("mi_backend must be cpu or cuda")
+    if backend == "cuda" and (parameters["profile"] != "current" or
+                              parameters["consensus_order"] != "consensus-first"):
+        raise ValueError("CUDA requires the current consensus-first workflow")
+    return backend
+
+
+def validate_collector_mode(enabled, mi_backend):
+    """Check the execution mode separately from scientific parameters."""
+    if type(enabled) is not bool:
+        raise ValueError("cuda_in_memory_consensus must be a Boolean")
+    if enabled and mi_backend != "cuda":
+        raise ValueError("In-memory consensus requires the CUDA backend")
+    return enabled
+
+
+def cuda_executable():
+    """Locate the explicit CUDA build alongside the standard executable."""
+    if sys.platform != "linux":
+        raise ValueError("The CUDA workflow requires Linux or Ubuntu under WSL")
+    binary = PACKAGE / "bin/sjaracne-cuda.exe"
+    if not binary.is_file() or not os.access(str(binary), os.X_OK):
+        raise ValueError("CUDA executable is missing. Run make -C SJARACNe cuda in the installed source checkout.")
+    return binary
+
+
+def check_cuda():
+    """Probe the compiled CUDA executable and return its visible device description."""
+    result = subprocess.run([str(cuda_executable()), "--cuda-check"],
+                            capture_output=True, text=True, check=False)
+    if result.returncode:
+        detail = result.stderr.strip() or result.stdout.strip()
+        raise ValueError("CUDA preflight failed: " + (detail or "device probe exited with status " + str(result.returncode)))
+    lines = result.stdout.strip().splitlines()
+    if len(lines) != 1:
+        raise ValueError("CUDA preflight did not report a device description")
+    return lines[0]
+
+
+def runtime_fingerprint(config_dir=None, mi_backend="cpu"):
     """Fingerprint package code, native inference and selected calibration files.
 
     Args:
         config_dir (str or Path, optional): Native configuration directory.
             Defaults to the installed package's configuration directory.
+        mi_backend (str): Validated inference backend, CPU or CUDA.
 
     Returns:
         dict: Hashes of package-root/bin Python sources, the native executable,
@@ -136,12 +185,15 @@ def runtime_fingerprint(config_dir=None):
         raise ValueError("Build the native executable in this installed SJARACNe package first")
     config = Path(config_dir) if config_dir is not None else PACKAGE / "config"
     paths = list(PACKAGE.glob("*.py")) + list((PACKAGE / "bin").glob("*.py"))
-    return {
+    fingerprint = {
         "python_runtime": {str(path.relative_to(PACKAGE)): sha256(path) for path in sorted(paths)},
         "native_sha256": sha256(binary),
         "config_sha256": {"config_threshold.txt": sha256(config / "config_threshold.txt")},
         "pchip_data_sha256": sha256(PACKAGE / "config/apmi_pchip.json"),
     }
+    if mi_backend == "cuda":
+        fingerprint["native_cuda_sha256"] = sha256(cuda_executable())
+    return fingerprint
 
 
 def prepare(request):
@@ -167,16 +219,26 @@ def prepare(request):
     parameters = validate_parameters(request["parameters"], observations)
     if "bootstrap_num" in request and integer(request["bootstrap_num"], "bootstrap_num") != parameters["bootstrap_num"]:
         raise ValueError("Scatter bootstrap_num differs from the scientific settings")
-    fingerprint = runtime_fingerprint(request.get("aracne_config_dir"))
+    mi_backend = validate_mi_backend(request.get("mi_backend", "cpu"), parameters)
+    collector = validate_collector_mode(request.get("cuda_in_memory_consensus", False), mi_backend)
+    batch_size = request.get("cuda_seeds_per_task")
+    if batch_size is not None:
+        if mi_backend != "cuda":
+            raise ValueError("cuda_seeds_per_task requires the CUDA backend")
+        integer(batch_size, "cuda_seeds_per_task")
+    fingerprint = runtime_fingerprint(request.get("aracne_config_dir"), mi_backend)
     validate_inputs(str(expression), str(hubs), "hub_overlap_validation.txt")
     normalize_lf(expression, "expression.exp")
     normalize_lf(hubs, "hubs.txt")
-    write_json("parameters.json", {
+    settings = {
         "schema": SCHEMA, "parameters": parameters, "observation_count": observations,
-        "runtime": fingerprint,
+        "runtime": fingerprint, "mi_backend": mi_backend,
         "input_sha256": {"exp_file": sha256("expression.exp"), "probe_file": sha256("hubs.txt")},
         "original_input_sha256": {"exp_file": sha256(expression), "probe_file": sha256(hubs)},
-    })
+    }
+    if collector:
+        settings.update(cuda_in_memory_consensus=True, cuda_seeds_per_task=batch_size or 10)
+    write_json("parameters.json", settings)
 
 
 def checked_settings(request):
@@ -196,7 +258,8 @@ def checked_settings(request):
     settings = read_json(request["settings"])
     if settings.get("schema") != SCHEMA:
         raise ValueError("Unsupported prepared parameter schema")
-    if settings["runtime"] != runtime_fingerprint(request.get("aracne_config_dir")):
+    mi_backend = validate_mi_backend(settings.get("mi_backend", "cpu"), settings["parameters"])
+    if settings["runtime"] != runtime_fingerprint(request.get("aracne_config_dir"), mi_backend):
         raise ValueError("SJARACNe runtime/configuration differs from the preflight task")
     for key in ("exp_file", "probe_file"):
         if key in request and sha256(request[key]) != settings["input_sha256"][key]:
@@ -219,7 +282,7 @@ def adjacency_name(seed):
     return "TF_run_{:03d}.adj".format(integer(seed, "seed"))
 
 
-def native_command(request, parameters):
+def native_command(request, parameters, mi_backend="cpu", *, collector_batch_size=None):
     """Build literal native argv from resolved options and a bounded seed.
 
     The same hub file supplies reconstruction sources (``-s``) and regulator
@@ -230,6 +293,8 @@ def native_command(request, parameters):
     Args:
         request (dict): Staged input paths, ``seed`` and optional native config.
         parameters (dict): Scientific options resolved during preflight.
+        mi_backend (str): Inference backend bound to the prepared settings.
+        collector_batch_size (int or None): Seeds per in-memory checkpoint.
 
     Returns:
         list: Native executable and arguments for one reconstruction.
@@ -239,28 +304,67 @@ def native_command(request, parameters):
     """
     seed = integer(request["seed"], "seed", maximum=parameters["bootstrap_num"])
     config = request.get("aracne_config_dir") or str(PACKAGE / "config")
-    command = [str(PACKAGE / "bin/sjaracne.exe"),
+    mi_backend = validate_mi_backend(mi_backend, parameters)
+    if collector_batch_size is not None and (mi_backend != "cuda" or seed != 1):
+        raise ValueError("In-memory consensus requires CUDA with a seed range starting at one")
+    binary = cuda_executable() if mi_backend == "cuda" else PACKAGE / "bin/sjaracne.exe"
+    output = "consensus.adj" if collector_batch_size is not None else adjacency_name(seed)
+    command = [str(binary),
                "-i", request["exp_file"], "-l", request["probe_file"], "-s", request["probe_file"],
                "-p", str(parameters["p_value_bootstrap"]), "-a", "adaptive_partitioning", "-H", config,
-               "-N", str(parameters["depth"]), "-o", adjacency_name(seed), "-S", str(seed)]
+               "-N", str(parameters["depth"]), "-o", output, "-S", str(seed)]
+    if mi_backend == "cuda":
+        command += ["--mi-backend", "cuda"]
     if parameters["sampling_method"] == "with-replacement":
         command += ["-r", "1"]
     else:
         command += ["-u", parameters["subsample_spec"]]
     if parameters["apmi_null_model"] == "pchip":
         command += ["-M", "pchip"]
+    if collector_batch_size is not None:
+        command += ["--cuda-seed-count", str(parameters["bootstrap_num"]),
+                    "--cuda-consensus-batch-size", str(collector_batch_size),
+                    "--min-recurrence", str(parameters["min_recurrence"])]
+        return command + native_dpi_arguments(parameters)
     if parameters["consensus_order"] == "consensus-first":
         command += ["--raw-mi"]
         return command
+    return command + native_dpi_arguments(parameters)
+
+
+def native_dpi_arguments(parameters):
+    """Keep final DPI options identical across both native consensus paths."""
     if parameters["dynamic_dpi"]:
-        command += ["--dynamic-dpi"]
+        arguments = ["--dynamic-dpi"]
         for name, flag in (("dpi_href", "--dpi-href"), ("dpi_slope", "--dpi-slope"), ("dpi_max", "--dpi-max"),
                            ("dpi_offset", "--dpi-offset")):
             if name in parameters:
-                command += [flag, str(parameters[name])]
-    else:
-        command += ["-e", str(parameters["tolerance"])]
-    return command
+                arguments += [flag, str(parameters[name])]
+        return arguments
+    return ["-e", str(parameters["tolerance"])]
+
+
+def inference_provenance(seed, command, returncode, settings, settings_digest, stdout_path, *, collected_edges=None):
+    """Build a producer receipt from the executed command and its seed log."""
+    mi_backend = settings.get("mi_backend", "cpu")
+    provenance = {"seed": seed, "argv": command, "returncode": returncode,
+                  "runtime": settings["runtime"], "input_sha256": settings["input_sha256"],
+                  "prepared_settings_sha256": settings_digest, "mi_backend": mi_backend}
+    if mi_backend == "cuda":
+        with stdout_path.open(encoding="utf-8", errors="replace") as stdout:
+            devices = [line[len(CUDA_DEVICE_PREFIX):].strip() for line in stdout if line.startswith(CUDA_DEVICE_PREFIX)]
+        if len(devices) == 1 and devices[0]:
+            provenance.update(cuda_device=devices[0], cuda_configuration=CUDA_CONFIGURATION)
+        elif returncode == 0:
+            provenance["error"] = "CUDA inference did not report its device"
+    if returncode == 0 and "error" not in provenance:
+        if collected_edges is None:
+            output = Path(adjacency_name(seed))
+            provenance["adjacency_sha256"] = sha256(output)
+            provenance["adjacency_size_bytes"] = output.stat().st_size
+        else:
+            provenance.update(cuda_in_memory_consensus=True, collected_edges=collected_edges)
+    return provenance
 
 
 def infer(request):
@@ -282,35 +386,213 @@ def infer(request):
         RuntimeError: Native inference returns a nonzero exit status.
     """
     settings = checked_settings(request)
-    command = native_command(request, settings["parameters"])
+    mi_backend = settings.get("mi_backend", "cpu")
+    command = native_command(request, settings["parameters"], mi_backend)
     output = Path(adjacency_name(request["seed"]))
     if output.exists():
         raise ValueError("Refusing to overwrite an adjacency file: " + str(output))
-    with Path("native.stdout.txt").open("x") as stdout, Path("native.stderr.txt").open("x") as stderr:
+    stdout_path = Path("native.stdout.txt")
+    with stdout_path.open("x") as stdout, Path("native.stderr.txt").open("x") as stderr:
         result = subprocess.run(command, stdout=stdout, stderr=stderr, check=False)
-    provenance = {"seed": request["seed"], "argv": command, "returncode": result.returncode,
-                  "runtime": settings["runtime"], "input_sha256": settings["input_sha256"],
-                  "prepared_settings_sha256": sha256(request["settings"])}
-    if result.returncode == 0:
-        provenance["adjacency_sha256"] = sha256(output)
-        provenance["adjacency_size_bytes"] = output.stat().st_size
+    provenance = inference_provenance(request["seed"], command, result.returncode, settings,
+                                     sha256(request["settings"]), stdout_path)
     write_json("run_provenance.json", provenance)
     if result.returncode:
         print(Path("native.stderr.txt").read_text(), file=sys.stderr)
         raise RuntimeError("Native inference failed; see native.stdout.txt/native.stderr.txt")
+    if "error" in provenance:
+        raise RuntimeError(provenance["error"])
+
+
+def split_batch_stdout(path, seeds, *, require_markers=False):
+    """Return the native stdout lines for each requested seed in batch order."""
+    with path.open(encoding="utf-8", errors="replace") as handle:
+        if len(seeds) == 1 and not require_markers:
+            return {seeds[0]: list(handle)}
+        logs = {}
+        current = None
+        for line in handle:
+            if line.startswith(CUDA_BATCH_SEED_PREFIX):
+                seed_index = len(logs)
+                if (seed_index >= len(seeds)
+                        or line.strip() != CUDA_BATCH_SEED_PREFIX + str(seeds[seed_index])):
+                    raise RuntimeError("CUDA batch reported unexpected seed markers")
+                current = logs[seeds[seed_index]] = []
+            if current is not None:
+                current.append(line)
+    if len(logs) != len(seeds):
+        raise RuntimeError("CUDA batch did not report every requested seed")
+    return logs
+
+
+def infer_batch(request):
+    """Run contiguous CUDA seeds in one native process and publish seed receipts."""
+    settings = checked_settings(request)
+    if settings.get("mi_backend") != "cuda":
+        raise ValueError("Batched inference requires the CUDA backend")
+    parameters = settings["parameters"]
+    first_seed = integer(request["first_seed"], "first_seed", maximum=parameters["bootstrap_num"])
+    seed_count = integer(request["seed_count"], "seed_count", maximum=parameters["bootstrap_num"] - first_seed + 1)
+    seeds = range(first_seed, first_seed + seed_count)
+    command = native_command(dict(request, seed=first_seed), parameters, "cuda")
+    if seed_count > 1:
+        command += ["--cuda-seed-count", str(seed_count)]
+    adjacencies = [Path(adjacency_name(seed)) for seed in seeds]
+    for path in adjacencies:
+        if path.exists() or path.is_symlink():
+            raise ValueError("Refusing to overwrite an adjacency file: " + str(path))
+
+    batch_stdout = Path("native.batch.stdout.txt")
+    batch_stderr = Path("native.batch.stderr.txt")
+    with batch_stdout.open("x") as stdout, batch_stderr.open("x") as stderr:
+        result = subprocess.run(command, stdout=stdout, stderr=stderr, check=False)
+    if result.returncode:
+        print(batch_stderr.read_text(encoding="utf-8", errors="replace"), file=sys.stderr)
+        raise RuntimeError("Native CUDA batch failed; see native.batch.stdout.txt/native.batch.stderr.txt")
+
+    logs = split_batch_stdout(batch_stdout, seeds)
+    settings_digest = sha256(request["settings"])
+    batch = {"first_seed": first_seed, "seed_count": seed_count}
+    receipts, seed_stdout, seed_stderr = [], [], []
+    stderr = batch_stderr.read_text(encoding="utf-8", errors="replace")
+    for seed in seeds:
+        stdout_path = Path(f"native.{seed:03d}.stdout.txt")
+        stderr_path = Path(f"native.{seed:03d}.stderr.txt")
+        with stdout_path.open("x", encoding="utf-8", newline="\n") as handle:
+            handle.writelines(logs[seed])
+        # Stderr is shared by the entire native invocation.
+        with stderr_path.open("x", encoding="utf-8", newline="\n") as handle:
+            handle.write(stderr)
+        provenance = inference_provenance(seed, command, result.returncode, settings, settings_digest, stdout_path)
+        if "error" in provenance:
+            raise RuntimeError(provenance["error"] + f" for seed {seed}")
+        provenance["cuda_batch"] = batch
+        receipts.append((Path(f"run_{seed:03d}_provenance.json"), provenance))
+        seed_stdout.append(stdout_path)
+        seed_stderr.append(stderr_path)
+
+    for path, provenance in receipts:
+        write_json(path, provenance)
+    # Pass explicit numeric seed order to WDL, including when the filenames
+    # cross a decimal digit boundary.
+    for filename, paths in (("adjacencies.txt", adjacencies),
+                            ("run_provenance.txt", [path for path, _ in receipts]),
+                            ("native_stdout.txt", seed_stdout), ("native_stderr.txt", seed_stderr)):
+        with Path(filename).open("x", encoding="utf-8", newline="\n") as handle:
+            handle.writelines(f"{path}\n" for path in paths)
+
+
+def collector_events(logs, batch_size):
+    """Validate the per-seed fold and the logical batch checkpoints in order."""
+    counts = {}
+    checkpoints = []
+    for seed, lines in logs.items():
+        events = [line.strip() for line in lines if line.startswith(COLLECTOR_PREFIX)]
+        completed = COLLECTOR_SEED.fullmatch(events[0]) if events else None
+        if completed is None or int(completed[1]) != seed:
+            raise RuntimeError("CUDA collector did not report a fold for seed {}".format(seed))
+        counts[seed] = int(completed[2])
+        expected = []
+        if seed % batch_size == 0 or seed == len(logs):
+            expected.append(COLLECTOR_PREFIX + "checkpoint=" + str(seed))
+            checkpoints.append(seed)
+        if events[1:] != expected:
+            raise RuntimeError("CUDA collector reported unexpected checkpoint events for seed {}".format(seed))
+    return counts, checkpoints
+
+
+def write_collector_receipts(logs, stderr, counts, batch_size, command, settings, settings_digest):
+    """Publish seed logs and receipts for confirmed in-memory folds."""
+    receipts, seed_stdout, seed_stderr, resamples = [], [], [], []
+    for seed, lines in logs.items():
+        stdout_path = Path(f"native.{seed:03d}.stdout.txt")
+        stderr_path = Path(f"native.{seed:03d}.stderr.txt")
+        receipt_path = Path(f"run_{seed:03d}_provenance.json")
+        with stdout_path.open("x", encoding="utf-8", newline="\n") as handle:
+            handle.writelines(lines)
+        with stderr_path.open("x", encoding="utf-8", newline="\n") as handle:
+            handle.write(stderr)
+        receipt = inference_provenance(seed, command, 0, settings, settings_digest, stdout_path,
+                                       collected_edges=counts[seed])
+        if "error" in receipt:
+            raise RuntimeError(receipt["error"] + f" for seed {seed}")
+        first = (seed - 1) // batch_size * batch_size + 1
+        batch = {"first_seed": first, "seed_count": min(batch_size, len(logs) - first + 1)}
+        receipt["cuda_batch"] = batch
+        receipts.append((receipt_path, receipt))
+        seed_stdout.append(stdout_path)
+        seed_stderr.append(stderr_path)
+        resamples.append({"seed": seed, "collected_edges": counts[seed],
+                          "cuda_device": receipt["cuda_device"], "cuda_batch": batch})
+
+    for path, receipt in receipts:
+        write_json(path, receipt)
+    for filename, paths in (("run_provenance.txt", [path for path, _ in receipts]),
+                            ("native_stdout.txt", seed_stdout), ("native_stderr.txt", seed_stderr)):
+        with Path(filename).open("x", encoding="utf-8", newline="\n") as handle:
+            handle.writelines(f"{path}\n" for path in paths)
+    return resamples
+
+
+def run_native_consensus(command, provenance):
+    """Capture native diagnostics and bind their result to the task receipt."""
+    provenance["argv"] = command
+    with Path("consensus.native.stdout.txt").open("x", encoding="utf-8") as stdout, \
+            Path("consensus.native.stderr.txt").open("x", encoding="utf-8") as stderr:
+        result = subprocess.run(command, stdout=stdout, stderr=stderr, check=False)
+    provenance["returncode"] = result.returncode
+    if result.returncode:
+        write_json("consensus_provenance.json", provenance)
+        raise RuntimeError("Native consensus/DPI failed; see consensus.native.stdout.txt/consensus.native.stderr.txt")
+
+
+def write_consensus_completion(provenance):
+    """Fingerprint all four published network and parameter files."""
+    provenance["output_sha256"] = {name: sha256(Path("results") / name) for name in (
+        "consensus_network_3col_.txt", "consensus_network_ncol_.txt", "bootstrap_info_.txt", "parameter_info_.txt")}
+    write_json("consensus_provenance.json", provenance)
+
+
+def in_memory_consensus(request, settings, settings_digest):
+    """Use one native CUDA process to reconstruct, fold and prune all seeds."""
+    if request.get("verify_raw_hashes", False) or request["adjacencies"] or request["run_provenance"]:
+        raise ValueError("In-memory consensus takes no raw adjacency files or raw-hash verification")
+    batch_size = integer(request["cuda_seeds_per_task"], "cuda_seeds_per_task")
+    if batch_size != settings.get("cuda_seeds_per_task"):
+        raise ValueError("Collector batch size differs from the prepared settings")
+    parameters = settings["parameters"]
+    command = native_command(dict(request, seed=1), parameters, "cuda", collector_batch_size=batch_size)
+    provenance = {"schema": "sjaracne-consensus-v1", "runtime": settings["runtime"], "mi_backend": "cuda",
+                  "parameters": parameters, "prepared_settings_sha256": settings_digest,
+                  "input_sha256": settings["input_sha256"], "adjacencies": [], "cuda_in_memory_consensus": True,
+                  "raw_hash_verification": {"requested": False, "performed": False, "method": "not-applicable"}}
+    run_native_consensus(command, provenance)
+    stdout_path = Path("consensus.native.stdout.txt")
+    stderr = Path("consensus.native.stderr.txt").read_text(encoding="utf-8", errors="replace")
+    logs = split_batch_stdout(stdout_path, range(1, parameters["bootstrap_num"] + 1), require_markers=True)
+    counts, checkpoints = collector_events(logs, batch_size)
+    provenance["collector_checkpoints"] = checkpoints
+    provenance["collected_resamples"] = write_collector_receipts(
+        logs, stderr, counts, batch_size, command, settings, settings_digest)
+    network = export_native_consensus("consensus.adj", "results", parameters)
+    provenance["native_adjacency_sha256"] = sha256("consensus.adj")
+    module = importlib.import_module("SJARACNe.bin.create_consensus_network")
+    module.create_enhanced_consensus_network(request["exp_file"], network, "results", preserve_mi=True)
+    write_consensus_completion(provenance)
 
 
 def consensus(request):
     """Verify reconstruction provenance before staging shared consensus inputs.
 
-    Requires one adjacency/provenance pair per seed, ordered from 1 through
+    File-based runs require one adjacency/provenance pair per seed, ordered from 1 through
     ``bootstrap_num``. Producer hashes are retained as reported; raw file bytes
     are rehashed only when the operational ``verify_raw_hashes`` Boolean is true
     (default false). Seed/settings/runtime/input checks remain unconditional.
     Consensus-first passes the existing localized files to
     the native accumulator and DPI in one invocation. DPI-first retains the
     historical Python selector. Only final networks are enhanced from the full
-    expression matrix. Successful completion hashes all four retained outputs.
+    expression matrix. The opt-in CUDA collector folds seeds without raw
+    adjacency files. Successful completion hashes all four retained outputs.
 
     Args:
         request (dict): Prepared ``settings``, staged ``exp_file``, ordered
@@ -328,9 +610,16 @@ def consensus(request):
         raise ValueError("verify_raw_hashes must be a Boolean")
     settings = checked_settings(request)
     parameters = settings["parameters"]
+    mi_backend = settings.get("mi_backend", "cpu")
+    collector = validate_collector_mode(request.get("cuda_in_memory_consensus", False), mi_backend)
+    if collector != settings.get("cuda_in_memory_consensus", False):
+        raise ValueError("In-memory consensus mode differs from the prepared settings")
+    settings_sha256 = sha256(request["settings"])
+    if collector:
+        in_memory_consensus(request, settings, settings_sha256)
+        return
     adjacencies, provenance_files = request["adjacencies"], request["run_provenance"]
     n = parameters["bootstrap_num"]
-    settings_sha256 = sha256(request["settings"])
     if len(adjacencies) != n or len(provenance_files) != n:
         raise ValueError("Expected exactly bootstrap_num adjacencies and provenance records")
     # Check producer identity without a second full raw-data pass by default.
@@ -346,10 +635,15 @@ def consensus(request):
                 or provenance.get("returncode") != 0 or provenance.get("runtime") != settings["runtime"]
                 or provenance.get("input_sha256") != settings["input_sha256"]
                 or provenance.get("prepared_settings_sha256") != settings_sha256
+                or provenance.get("mi_backend", "cpu") != mi_backend
                 or not isinstance(digest, str) or len(digest) != 64
                 or any(character not in "0123456789abcdef" for character in digest)
                 or not path.is_file()):
             raise ValueError("Mismatched adjacency/provenance for seed {}".format(seed))
+        if mi_backend == "cuda" and (not isinstance(provenance.get("cuda_device"), str)
+                                      or not provenance["cuda_device"].strip()
+                                      or provenance.get("cuda_configuration") != CUDA_CONFIGURATION):
+            raise ValueError("Missing or inconsistent CUDA provenance for seed {}".format(seed))
         info = path.stat()
         # Older producer receipts omitted the size. Keep them compatible while
         # enforcing the cheap byte-count check whenever a producer supplies it.
@@ -363,6 +657,8 @@ def consensus(request):
         validated_adjacencies.append({"seed": seed, "sha256": digest,
                                       "content_verified": verify_raw_hashes,
                                       "size_bytes": info.st_size})
+        if mi_backend == "cuda":
+            validated_adjacencies[-1]["cuda_device"] = provenance["cuda_device"]
     def check_raw_unchanged():
         # This catches ordinary replacement/truncation, not same-metadata
         # content changes; only opt-in SHA verification checks file contents.
@@ -373,7 +669,7 @@ def consensus(request):
     check_raw_unchanged()
     module = importlib.import_module("SJARACNe.bin.create_consensus_network")
     native_order = parameters["consensus_order"] == "consensus-first"
-    provenance = {"schema": "sjaracne-consensus-v1", "runtime": settings["runtime"],
+    provenance = {"schema": "sjaracne-consensus-v1", "runtime": settings["runtime"], "mi_backend": mi_backend,
                   "parameters": parameters, "prepared_settings_sha256": settings_sha256,
                   "input_sha256": settings["input_sha256"],
                   "adjacencies": validated_adjacencies, "returncode": 0,
@@ -382,14 +678,7 @@ def consensus(request):
                       "method": "sha256" if verify_raw_hashes else "not-reverified"}}
     if native_order:
         command = native_consensus_command(request, parameters)
-        provenance["argv"] = command
-        with Path("consensus.native.stdout.txt").open("x", encoding="utf-8") as stdout, \
-                Path("consensus.native.stderr.txt").open("x", encoding="utf-8") as stderr:
-            result = subprocess.run(command, stdout=stdout, stderr=stderr, check=False)
-        provenance["returncode"] = result.returncode
-        if result.returncode:
-            write_json("consensus_provenance.json", provenance)
-            raise RuntimeError("Native consensus/DPI failed; see consensus.native.stdout.txt/consensus.native.stderr.txt")
+        run_native_consensus(command, provenance)
         check_raw_unchanged()
         network = export_native_consensus("consensus.adj", "results", parameters)
         provenance["native_adjacency_sha256"] = sha256("consensus.adj")
@@ -410,9 +699,7 @@ def consensus(request):
     else:
         module.create_enhanced_consensus_network(request["exp_file"], network, "results")
     check_raw_unchanged()
-    provenance["output_sha256"] = {name: sha256(Path("results") / name) for name in (
-        "consensus_network_3col_.txt", "consensus_network_ncol_.txt", "bootstrap_info_.txt", "parameter_info_.txt")}
-    write_json("consensus_provenance.json", provenance)
+    write_consensus_completion(provenance)
 
 
 def native_consensus_command(request, parameters):
@@ -444,15 +731,7 @@ def native_consensus_command(request, parameters):
                "--min-recurrence", str(parameters["min_recurrence"]),
                "-i", request["exp_file"], "-s", request["probe_file"], "-l", request["probe_file"],
                "-H", config, "-N", str(parameters["depth"]), "-o", "consensus.adj"]
-    if parameters["dynamic_dpi"]:
-        command += ["--dynamic-dpi"]
-        for name, flag in (("dpi_href", "--dpi-href"), ("dpi_slope", "--dpi-slope"),
-                           ("dpi_max", "--dpi-max"), ("dpi_offset", "--dpi-offset")):
-            if name in parameters:
-                command += [flag, str(parameters[name])]
-    else:
-        command += ["-e", str(parameters["tolerance"])]
-    return command
+    return command + native_dpi_arguments(parameters)
 
 
 def export_native_consensus(adjacency, output_dir, parameters):
@@ -533,10 +812,10 @@ def export_native_consensus(adjacency, output_dir, parameters):
 def main():
     """Dispatch an engine-localized JSON request to one WDL task stage."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("prepare", "infer", "consensus"))
+    parser.add_argument("stage", choices=("prepare", "infer", "infer-batch", "consensus"))
     parser.add_argument("request", help="Engine-localized JSON request file")
     args = parser.parse_args()
-    {"prepare": prepare, "infer": infer, "consensus": consensus}[args.stage](read_json(args.request))
+    {"prepare": prepare, "infer": infer, "infer-batch": infer_batch, "consensus": consensus}[args.stage](read_json(args.request))
 
 
 if __name__ == "__main__":

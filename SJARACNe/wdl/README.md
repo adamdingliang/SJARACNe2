@@ -202,9 +202,64 @@ preparation, 4 GiB per reconstruction and 8 GiB for consensus, adjustable with
 scheduling reservations, not measured peaks or hard limits.
 
 The direct-WDL configuration uses two CPUs/two scatter slots and 16 GiB.
+
+### CUDA inference
+
+Build in Linux or WSL with an NVIDIA driver and `nvcc` on `PATH`.
+The Make target defaults to `CUDA_ARCH=86` for the RTX 3060. Override it
+with `80` for A100, `90` for H100 or H200, `100` for B200, or `120` for
+the RTX 5070 Laptop GPU. Blackwell targets require CUDA Toolkit 12.8 or later.
+Run `SJARACNe/bin/sjaracne-cuda.exe --cuda-check` before starting the workflow.
+The end-to-end benchmarks used an RTX 3060. The other targets were checked
+by compiling the kernel.
+[CUDA architectures](https://developer.nvidia.com/cuda/gpus) · [CUDA 12.8 release notes](https://docs.nvidia.com/cuda/archive/12.8.0/cuda-toolkit-release-notes/)
+
+For CUDA, build the optional executable with `make -C SJARACNe cuda` and
+set `SJARACNe.mi_backend` to `cuda` in the WDL job inputs. Use a local
+backend configuration with `[run.workflow.scatter]` set to
+`concurrency = 1` for a single GPU. The CLI generates this setting
+automatically for `--mi-backend cuda` on the trusted local backend.
+CUDA tasks default to 10 sequential seeds per native process. Set
+`SJARACNe.cuda_seeds_per_task` in a direct WDL job or use
+`--cuda-seeds-per-task` on the CLI to override the batch size. Each seed
+still produces its own adjacency and provenance. The final batch can be
+shorter, and the workflow collects the per-seed files before consensus.
 `--sprocket-config` selects a trusted custom backend configuration, which owns
 concurrency and the overall budget; do not combine it with `--jobs` or `--serial`.
 Per-task memory requests still enter WDL.
+
+To use in-memory consensus, set `SJARACNe.cuda_in_memory_consensus: true`
+in a CUDA job or pass `--cuda-in-memory-consensus` to the local CLI.
+Sprocket runs inference and consensus in one task. The native process
+folds each seed in numeric order into a CPU accumulator, which needs
+12 bytes per source and target slot plus container overhead. Size
+`consensus_memory` for both inference and the accumulator. The
+`adjacencies` output is empty in this mode. `consensus_provenance`
+records seed receipts and the completed batch boundaries set by
+`cuda_seeds_per_task`. The tally exists for the life of the task,
+so a failed attempt restarts at seed 1. Use file-backed runs to
+retain raw graphs or verify their hashes.
+
+CUDA uses eight lanes per pair, FP32 MI scoring and FP64 partition
+decisions. Small scoring differences can change cutoff or DPI decisions.
+Local CWL supports file-backed CUDA with `--engine cwl` and the current profile.
+
+These WSL2 TF benchmarks used 100 resamples, K20, consensus-first DPI
+and network QC. CPU ran four concurrent single-threaded tasks. File-backed
+CUDA ran ten seeds per task on one RTX 3060.
+
+| Dataset | CPU | File-backed CUDA | Speedup | CPU-only / CUDA-only edges |
+| --- | ---: | ---: | ---: | ---: |
+| BRCA100 | 27m 02s | 9m 11s | 2.95× | 1 / 0 |
+| TCGA-LUAD | 1h 29m 13s | 46m 04s | 1.94× | 2 / 4 |
+| TCGA-BLCA | 1h 13m 23s | 39m 44s | 1.85× | 3 / 3 |
+
+The TCGA-LUAD in-memory run took 25m 06s and produced byte-identical final
+networks compared with file-backed CUDA. Peak process RSS was 1.48 GiB
+for the collector and 0.90 GiB for the file-backed run.
+[Collector validation](https://github.com/adamdingliang/SJARACNe2/issues/34) · [AP-MI kernel experiments](../../tools/apmi_cuda/README.md)
+
+### Published outputs
 
 The CLI publishes four network/metadata files and `sjaracne_run.json` with resolved
 options and engine paths. It refuses nonempty output directories. Logs, engine

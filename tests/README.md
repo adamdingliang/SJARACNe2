@@ -75,6 +75,10 @@ Direct discovery can skip unavailable native programs. Set
 runner pins both executables and the installed runtime to this checkout;
 `PYTHONPATH` alone does not control imports in CWL subprocesses.
 
+To include the optional native CUDA tests in regression, build
+`make -C SJARACNe cuda` and set `SJARACNE_TEST_CUDA_EXE` to the absolute
+path of `SJARACNe/bin/sjaracne-cuda.exe` on a CUDA host.
+
 After building the native binary and installing this checkout, dynamic-DPI
 checks can also be run directly:
 

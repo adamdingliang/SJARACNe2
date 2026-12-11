@@ -17,12 +17,14 @@
 #include "apmi_null_model.h"
 #include "consensus.h"
 #include "matrix.h"
+#ifdef SJARACNE_ENABLE_CUDA
+#include <filesystem>
+#include "cuda/apmi_cuda.h"
+#endif
 
 //------------------------------------------------------------------------------------
 
-const int NUM_OPTIONS = 31;
-
-const char *option[NUM_OPTIONS] =
+const char *option[] =
 {
 "-a <algorithm>     default: adaptive_partitioning",
 "-c <+/-probeId %>  Conditional network reconstruction, default: NONE [****]\n"
@@ -53,6 +55,12 @@ const char *option[NUM_OPTIONS] =
 "                   factors in the input dataset, default: NONE [***]",
 "-M pchip           Opt in to the bundled experimental AP-MI PCHIP cutoff;\n"
 "                   requires -N 40, m=50..10000 and p=1e-7..0.05; no tail flag",
+"--mi-backend <cpu|cuda> AP-MI backend, default: cpu; cuda requires the optional build",
+"--cuda-check       Report the CUDA device for the optional build and exit",
+"--cuda-seed-count <count> Estimate consecutive CUDA raw-MI seeds starting at -S;\n"
+"                   write TF_run_<seed>.adj files in the working directory",
+"--cuda-consensus-batch-size <count> Collect seeds in memory and record each\n"
+"                   completed batch. Apply consensus and DPI once after the last seed.",
 "-N <npar_limit>    Maximum allowed value of npar, default: 20",
 "-S <Seed>	    Initial seed for random number generator, default: 1",
 "-n <level>         Array measurement noise level, default: 0",
@@ -104,8 +112,8 @@ void writeUsage(const char *progname)
 {
    std::printf("Usage: %s [OPTION] ...\n\n", progname);
 
-   for (int i = 0; i < NUM_OPTIONS; i++)
-      std::printf("    %s\n", option[i]);
+   for (const char *line : option)
+      std::printf("    %s\n", line);
 
    std::printf("\n");
 
@@ -150,26 +158,28 @@ int parseDynamicDpiReference(const std::string& argument)
 //------------------------------------------------------------------------------------
 
 /**
- * Parse the inclusive support cutoff from decimal digits.
+ * Parse a positive integer from decimal digits.
  * Signs, fractions and partially parsed values are rejected before conversion;
  * the supported run-count range is also bounded by INT_MAX in the manifest.
  *
- * @param text Literal value supplied to --min-recurrence.
- * @return A cutoff in [1, INT_MAX].
+ * @param optionName Name of the option receiving the value.
+ * @param text Literal value supplied to the option.
+ * @return An integer in [1, INT_MAX].
  * @throws std::string If the token is not a supported positive integer.
  */
-int parsePositiveConsensusInteger(const std::string& text)
+int parsePositiveInteger(const char *optionName, const std::string& text)
 {
+   const std::string option = std::string("Option '") + optionName + "'";
    if (text.empty())
-      throw std::string("Option '--min-recurrence' requires a positive integer.");
+      throw option + " requires a positive integer.";
    for (std::string::const_iterator c = text.begin(); c != text.end(); ++c)
       if (*c < '0' || *c > '9')
-         throw std::string("Option '--min-recurrence' requires a positive integer.");
+         throw option + " requires a positive integer.";
    errno = 0;
    char *end = NULL;
    const long value = std::strtol(text.c_str(), &end, 10);
    if (errno == ERANGE || *end != '\0' || value < 1 || value > INT_MAX)
-      throw std::string("Option '--min-recurrence' must be in [1,2147483647].");
+      throw option + " must be in [1,2147483647].";
    return static_cast<int>(value);
 }
 
@@ -178,6 +188,7 @@ Parameter parseParameter(int argc, char *argv[])
    Parameter p; // initializes parameters to default values
 
    std::string temp;
+   const char *seedArgument = NULL;
 
    int nextArgument = 1;
    while (nextArgument < argc && argv[nextArgument][0] == '-' &&
@@ -232,6 +243,23 @@ Parameter parseParameter(int argc, char *argv[])
                // epsilon=1 and rejects dynamic DPI for raw resample output.
                p.rawMi = true;
             }
+            else if (name == "mi-backend")
+            {
+               const std::string value = inlineValue ? longArgument.substr(equal + 1) : takeValue();
+               if (value != "cpu" && value != "cuda")
+                  throw std::string("Option '--mi-backend' requires 'cpu' or 'cuda'.");
+               p.cudaMi = value == "cuda";
+            }
+            else if (name == "cuda-seed-count")
+            {
+               const std::string value = inlineValue ? longArgument.substr(equal + 1) : takeValue();
+               p.cudaSeedCount = parsePositiveInteger("--cuda-seed-count", value);
+            }
+            else if (name == "cuda-consensus-batch-size")
+            {
+               const std::string value = inlineValue ? longArgument.substr(equal + 1) : takeValue();
+               p.cudaConsensusBatchSize = parsePositiveInteger("--cuda-consensus-batch-size", value);
+            }
             else if (name == "consensus-inputs")
             {
                p.consensusInputs = inlineValue ? longArgument.substr(equal + 1) : takeValue();
@@ -241,7 +269,7 @@ Parameter parseParameter(int argc, char *argv[])
             else if (name == "min-recurrence")
             {
                const std::string value = inlineValue ? longArgument.substr(equal + 1) : takeValue();
-               p.minRecurrence = parsePositiveConsensusInteger(value);
+               p.minRecurrence = parsePositiveInteger("--min-recurrence", value);
                p.minRecurrenceSpecified = true;
             }
             else if (name == "dynamic-dpi")
@@ -281,7 +309,7 @@ Parameter parseParameter(int argc, char *argv[])
                       throw std::string("Option '-M' requires the bundled model name 'pchip'.");
                    break;
          case 'N': p.nparLimit  = std::atoi(takeValue()); break; // max npar value
-         case 'S': p.seed       = std::atoi(takeValue()); break; // seed
+         case 'S': seedArgument = takeValue(); break;            // seed
          case 'n': p.correction = std::atof(takeValue()); break; // correction for noise
          case 'o': p.outfile    = takeValue(); break;            // output file
          case 'p': p.pvalue     = parseFiniteNumericOption("-p", takeValue()); break; // p-value
@@ -319,6 +347,10 @@ Parameter parseParameter(int argc, char *argv[])
    {
       const std::string remaining = argv[argument];
       const std::string name = remaining.substr(0, remaining.find('='));
+      if (name == "--mi-backend")
+         throw std::string("Option '--mi-backend' cannot follow positional arguments or '--'.");
+      if (name == "--cuda-seed-count" || name == "--cuda-consensus-batch-size")
+         throw std::string("Option '") + name + "' cannot follow positional arguments or '--'.";
       if (name == "--dynamic-dpi" || name == "--dpi-href" ||
           name == "--dpi-slope" || name == "--dpi-max" || name == "--dpi-offset" ||
           name == "--raw-mi" || name == "--consensus-inputs" || name == "--min-recurrence")
@@ -326,7 +358,17 @@ Parameter parseParameter(int argc, char *argv[])
                "' was not parsed; these options cannot follow positional arguments or '--'.";
    }
 
+   if (seedArgument != NULL)
+      p.seed = p.cudaSeedCount == 0 ? std::atoi(seedArgument) : parsePositiveInteger("-S", seedArgument);
    checkParameter(p);
+
+   if (p.cudaSeedCount != 0)
+   {
+      if (!p.cudaMi || (!p.rawMi && p.cudaConsensusBatchSize == 0))
+         throw std::string("Option '--cuda-seed-count' requires '--mi-backend cuda' and '--raw-mi'.");
+      if (p.cudaSeedCount - 1 > INT_MAX - p.seed)
+         throw std::string("The CUDA batch extends beyond the maximum seed 2147483647.");
+   }
 
    std::cout << "Displaying parameters" << std::endl;
    displayParameter(p);
@@ -393,24 +435,187 @@ void findEstimatorMatchedThreshold(int n, Parameter& p)
 
 //------------------------------------------------------------------------------------
 
-void runStandard(int argc, char *argv[])
+void readExpressionData(const Parameter& p, Microarray_Set& data)
 {
-   Parameter p = parseParameter(argc, argv);
-   std::srand(p.seed);
-   // Reject existing-file aliases for explicit outputs before processing.
-   // The consensus builder adds manifest raw inputs to this check; the final
-   // check below also covers any generated default output filename.
-   if (p.rawMi || !p.consensusInputs.empty())
-      validateNativeOutputPaths(p, std::vector<std::string>());
-   Microarray_Set data;
-
    data.read(p.infile);
 
    if (p.mean > 0.0 || p.cv > 0.0)
       std::cout << data.filter(p.mean, p.cv)
                 << " markers disabled due to lack of dynamic range."
                 << std::endl << std::endl;
+}
 
+#ifdef SJARACNE_ENABLE_CUDA
+void requireNewCudaBatchOutput(const std::string& path)
+{
+   if (std::filesystem::exists(std::filesystem::symlink_status(path)))
+      throw std::string("Refusing to replace existing CUDA batch output: ") + path;
+}
+#endif
+
+std::vector<int> resolveNetworkSources(const Parameter& p, const Microarray_Set& data)
+{
+   std::vector<int> ids;
+
+   if (p.hub != "")
+   {
+      std::string hub = p.hub;
+
+      if (hub.length() == 0 || hub[0] != '_')
+         hub = "_" + hub;
+
+      int hubId = data.getProbeId(hub);
+      if (hubId == -1)
+         throw "Cannot find the hub probe: " + p.hub + ", nothing to be computed!";
+
+      ids.push_back(hubId);
+   }
+
+   int numSubnets = p.subnet.size();
+   int numMissingSubnets = 0;
+
+   for (int i = 0; i < numSubnets; i++)
+   {
+      int gid = data.getProbeId(p.subnet[i]);
+      if (gid == -1)
+      {
+         std::cout << "Cannot find probe: " << p.subnet[i] << " in \""
+                   << p.subnetfile << "\" ... ignored." << std::endl;
+         numMissingSubnets++;
+      }
+      else
+         ids.push_back(gid);
+   }
+
+   if (p.subnetfile != "")
+   {
+      std::cout << "[SUBNETWORK] Requested: " << numSubnets
+                << ", matched: " << ids.size()
+                << ", missing: " << numMissingSubnets << std::endl;
+
+      if (ids.size() == 0)
+      {
+         std::ostringstream s;
+         s << "Subnetwork file \"" << p.subnetfile << "\" was supplied, but zero "
+           << "probe IDs matched the first column of \"" << p.infile
+           << "\" (requested: " << numSubnets
+           << "). Refusing to construct an all-gene network.";
+         throw s.str();
+      }
+   }
+   return ids;
+}
+
+Transfac resolveNetworkTFs(const Parameter& p, const Microarray_Set& data)
+{
+   Transfac transfac;
+
+   int numTFs = p.tf_list.size();
+
+   for (int i = 0; i < numTFs; i++)
+   {
+      int gid = data.getProbeId(p.tf_list[i]);
+      if (gid == -1)
+         std::cout << "Cannot find probe: " << p.tf_list[i] << " in \""
+                   << p.annotfile << "\" ... ignored." << std::endl;
+      else
+         transfac[gid] = 1;
+   }
+   return transfac;
+}
+
+void finishNetwork(Parameter& p, const Microarray_Set& data, const std::vector<int>& ids,
+                   Transfac& transfac, Matrix& matrix,
+                   const std::vector<std::string>& consensusRawInputs)
+{
+   if (p.writesConsensus())
+      std::cout << "[CONSENSUS] runs=" << p.consensusRuns
+                << " K=" << p.minRecurrence << " union_edges=" << p.consensusUnionEdges
+                << " candidate_edges=" << p.consensusCandidateEdges
+                << " source_rows=" << matrix.sourceRowCount() << std::endl;
+
+   bool dpiApplied = false;
+
+   // Resolve one tolerance for the graph that will actually be pruned. In
+   // consensus mode H includes every supplied, matched source row even when K
+   // selection leaves it empty; retained edge count is not a substitute for H.
+   if (p.dynamicDpi)
+   {
+      p.dpiActualH = matrix.sourceRowCount();
+      if (p.dpiActualH < 2)
+         throw std::string("Experimental dynamic DPI requires at least two reconstructed "
+                           "source rows; unresolved IDs do not count, but empty rows do.");
+      p.eps = resolveDynamicDpiEpsilon(p.dpiActualH, p.dpiHref, p.dpiSlope, p.dpiMax, p.dpiOffset);
+      const std::streamsize savedPrecision = std::cout.precision();
+      const std::ios::fmtflags savedFlags = std::cout.flags();
+      std::cout << "[DPI] WARNING: dynamic epsilon is an experimental engineering policy; "
+                   "biological accuracy and a universal anchor or slope are not established."
+                << std::endl;
+      std::cout << "[DPI] mode=experimental-dynamic H=" << p.dpiActualH
+                << " H_ref=" << p.dpiHref
+                << " slope=" << std::setprecision(17) << p.dpiSlope
+                << " offset=" << p.dpiOffset
+                << " epsilon_max=" << p.dpiMax
+                << " epsilon=" << p.eps
+                << " epsilon_hex=" << std::hexfloat << p.eps << std::endl;
+      std::cout.flags(savedFlags);
+      std::cout.precision(savedPrecision);
+   }
+
+   // Both inferred and consensus candidates use the same DPI implementation.
+   // Raw-MI mode has already been validated to keep eps=1, so its resample
+   // graphs skip this entire pruning stage and remain inputs for consensus.
+   if (p.eps != 1.0)
+   {
+      if (matrix.hasEnoughSourceRowsForDpi())
+      {
+         std::cout << "[NETWORK] Applying DPI ..." << std::endl;
+         matrix.reduce(p.eps, ids, transfac);
+         dpiApplied = true;
+      }
+      else
+         std::cout << "[NETWORK] Skipping DPI: fewer than two source rows are "
+                      "available; no eligible triangle can be formed."
+                   << std::endl;
+   }
+
+   if (p.outfile == "")
+      createOutfileName(p);
+
+   // The concrete network filename and all raw inputs are now known. Recheck
+   // them immediately before either diagnostic or network output is written.
+   if (p.rawMi || p.writesConsensus())
+      validateNativeOutputPaths(p, consensusRawInputs);
+#ifdef SJARACNE_ENABLE_CUDA
+   if (p.cudaSeedCount != 0)
+      requireNewCudaBatchOutput(p.outfile);
+#endif
+
+   if (!p.dpiWitnessFile.empty())
+   {
+      if (!dpiApplied)
+         throw std::string("DPI witness diagnostic '-W' requires DPI to be "
+                           "applied, but this network has fewer than two source "
+                           "rows.");
+
+      matrix.writeDpiWitnessDiagnostics(p, ids, transfac);
+   }
+
+   const DpiEdgeStatistics dpiStatistics = matrix.dpiEdgeStatistics(ids);
+   // The writer selects canonical rows/17-digit MI and checked publication
+   // for raw/consensus modes; historical inference keeps its output format.
+   matrix.write(data, ids, p);
+
+   std::cout << "[DPI_STATS] pre_edges=" << dpiStatistics.preEdges
+             << " pruned_edges=" << dpiStatistics.prunedEdges
+             << " post_edges=" << dpiStatistics.postEdges
+             << " dpi_applied=" << (dpiApplied ? 1 : 0) << std::endl;
+}
+
+void reconstructSeed(Parameter& p, Microarray_Set& data,
+                     std::unique_ptr<apmi_cuda::CudaResampleScorer> *cudaCache = NULL,
+                     ConsensusAccumulator *collector = NULL)
+{
    std::vector<int> lower, upper, selected, *arrays = NULL;
 
    int controlId = -1;
@@ -507,54 +712,7 @@ void runStandard(int argc, char *argv[])
                    "the model is not loaded."
                 << std::endl;
 
-   std::vector<int> ids;
-
-   if (p.hub != "")
-   {
-      std::string hub = p.hub;
-
-      if (hub.length() == 0 || hub[0] != '_')
-         hub = "_" + hub;
-
-      int hubId = data.getProbeId(hub);
-      if (hubId == -1)
-         throw "Cannot find the hub probe: " + p.hub + ", nothing to be computed!";
-
-      ids.push_back(hubId);
-   }
-
-   int numSubnets = p.subnet.size();
-   int numMissingSubnets = 0;
-
-   for (int i = 0; i < numSubnets; i++)
-   {
-      int gid = data.getProbeId(p.subnet[i]);
-      if (gid == -1)
-      {
-         std::cout << "Cannot find probe: " << p.subnet[i] << " in \""
-                   << p.subnetfile << "\" ... ignored." << std::endl;
-         numMissingSubnets++;
-      }
-      else
-         ids.push_back(gid);
-   }
-
-   if (p.subnetfile != "")
-   {
-      std::cout << "[SUBNETWORK] Requested: " << numSubnets
-                << ", matched: " << ids.size()
-                << ", missing: " << numMissingSubnets << std::endl;
-
-      if (ids.size() == 0)
-      {
-         std::ostringstream s;
-         s << "Subnetwork file \"" << p.subnetfile << "\" was supplied, but zero "
-           << "probe IDs matched the first column of \"" << p.infile
-           << "\" (requested: " << numSubnets
-           << "). Refusing to construct an all-gene network.";
-         throw s.str();
-      }
-   }
+   const std::vector<int> ids = resolveNetworkSources(p, data);
 
    if (p.correction != 0.0)
       data.computeMarkerVariance(arrays);
@@ -562,19 +720,7 @@ void runStandard(int argc, char *argv[])
    // Adaptive-partitioning MI does not consume Marker::bandwidth.  Avoid the
    // unnecessary variance pass and per-marker sort performed by that calculation.
 
-   Transfac transfac;
-
-   int numTFs = p.tf_list.size();
-
-   for (int i = 0; i < numTFs; i++)
-   {
-      int gid = data.getProbeId(p.tf_list[i]);
-      if (gid == -1)
-         std::cout << "Cannot find probe: " << p.tf_list[i] << " in \""
-                   << p.annotfile << "\" ... ignored." << std::endl;
-      else
-     transfac[gid] = 1;
-   }
+   Transfac transfac = collector == NULL ? resolveNetworkTFs(p, data) : Transfac();
 
    Matrix matrix;
    // Keep the resolved raw paths for output-alias checks after aggregation.
@@ -586,10 +732,6 @@ void runStandard(int argc, char *argv[])
    if (!p.consensusInputs.empty())
    {
       consensusRawInputs = buildConsensusFromManifest(data, ids, matrix, p);
-      std::cout << "[CONSENSUS] runs=" << p.consensusRuns
-                << " K=" << p.minRecurrence << " union_edges=" << p.consensusUnionEdges
-                << " candidate_edges=" << p.consensusCandidateEdges
-                << " source_rows=" << matrix.sourceRowCount() << std::endl;
    }
    else if (p.adjfile != "")
    {
@@ -645,81 +787,124 @@ void runStandard(int argc, char *argv[])
       data.addNoise();
 
       data.createEdgeMatrix(nsample, matrix, p.threshold, controlId, p.correction,
-                            p.nparLimit, ids, arrays);
+                            p.nparLimit, ids, arrays, p.cudaMi, cudaCache);
    }
 
-   bool dpiApplied = false;
-
-   // Resolve one tolerance for the graph that will actually be pruned. In
-   // consensus mode H includes every supplied, matched source row even when K
-   // selection leaves it empty; retained edge count is not a substitute for H.
-   if (p.dynamicDpi)
+   if (collector != NULL)
    {
-      p.dpiActualH = matrix.sourceRowCount();
-      if (p.dpiActualH < 2)
-         throw std::string("Experimental dynamic DPI requires at least two reconstructed "
-                           "source rows; unresolved IDs do not count, but empty rows do.");
-      p.eps = resolveDynamicDpiEpsilon(p.dpiActualH, p.dpiHref, p.dpiSlope, p.dpiMax, p.dpiOffset);
-      const std::streamsize savedPrecision = std::cout.precision();
-      const std::ios::fmtflags savedFlags = std::cout.flags();
-      std::cout << "[DPI] WARNING: dynamic epsilon is an experimental engineering policy; "
-                   "biological accuracy and a universal anchor or slope are not established."
-                << std::endl;
-      std::cout << "[DPI] mode=experimental-dynamic H=" << p.dpiActualH
-                << " H_ref=" << p.dpiHref
-                << " slope=" << std::setprecision(17) << p.dpiSlope
-                << " offset=" << p.dpiOffset
-                << " epsilon_max=" << p.dpiMax
-                << " epsilon=" << p.eps
-                << " epsilon_hex=" << std::hexfloat << p.eps << std::endl;
-      std::cout.flags(savedFlags);
-      std::cout.precision(savedPrecision);
+      const std::uint64_t edges = collector->addSeed(matrix, p.seed);
+      std::cout << "[COLLECTOR] seed=" << p.seed << " edges=" << edges << std::endl;
+      return;
    }
 
-   // Both inferred and consensus candidates use the same DPI implementation.
-   // Raw-MI mode has already been validated to keep eps=1, so its resample
-   // graphs skip this entire pruning stage and remain inputs for consensus.
-   if (p.eps != 1.0)
+   finishNetwork(p, data, ids, transfac, matrix, consensusRawInputs);
+}
+
+//------------------------------------------------------------------------------------
+
+#ifdef SJARACNE_ENABLE_CUDA
+std::string cudaBatchOutputName(int seed)
+{
+   std::ostringstream filename;
+   filename << "TF_run_" << std::setfill('0') << std::setw(3) << seed << ".adj";
+   return filename.str();
+}
+
+void runCudaSeedBatch(const Parameter& batch, const std::string& device)
+{
+   const bool collect = batch.cudaConsensusBatchSize != 0;
+   Parameter final = batch;
+   if (collect)
    {
-      if (matrix.hasEnoughSourceRowsForDpi())
+      if (final.outfile.empty())
+         final.outfile = "consensus.adj";
+      requireNewCudaBatchOutput(final.outfile);
+      validateNativeOutputPaths(final, {});
+   }
+   else
+   {
+      if (!batch.outfile.empty() && batch.outfile != cudaBatchOutputName(batch.seed))
+         throw std::string("CUDA batch '-o' must match the first output filename: ") +
+               cudaBatchOutputName(batch.seed);
+      Parameter output = batch;
+      for (int offset = 0; offset < batch.cudaSeedCount; ++offset)
       {
-         std::cout << "[NETWORK] Applying DPI ..." << std::endl;
-         matrix.reduce(p.eps, ids, transfac);
-         dpiApplied = true;
+         output.outfile = cudaBatchOutputName(batch.seed + offset);
+         requireNewCudaBatchOutput(output.outfile);
+         validateNativeOutputPaths(output, {});
       }
-      else
-         std::cout << "[NETWORK] Skipping DPI: fewer than two source rows are "
-                      "available; no eligible triangle can be formed."
-                   << std::endl;
    }
 
-   if (p.outfile == "")
-      createOutfileName(p);
-
-   // The concrete network filename and all raw inputs are now known. Recheck
-   // them immediately before either diagnostic or network output is written.
-   if (p.rawMi || !p.consensusInputs.empty())
-      validateNativeOutputPaths(p, consensusRawInputs);
-
-   if (!p.dpiWitnessFile.empty())
+   Microarray_Set pristine;
+   readExpressionData(batch, pristine);
+   std::vector<int> sources;
+   std::unique_ptr<ConsensusAccumulator> collector;
+   if (collect)
    {
-      if (!dpiApplied)
-         throw std::string("DPI witness diagnostic '-W' requires DPI to be "
-                           "applied, but this network has fewer than two source "
-                           "rows.");
-
-      matrix.writeDpiWitnessDiagnostics(p, ids, transfac);
+      sources = resolveNetworkSources(batch, pristine);
+      collector = std::make_unique<ConsensusAccumulator>(pristine.markerset.size(), sources);
+      std::cout << "[COLLECTOR] accumulator_bytes=" << collector->bytes() << std::endl;
    }
 
-   const DpiEdgeStatistics dpiStatistics = matrix.dpiEdgeStatistics(ids);
-   // The writer selects canonical rows/17-digit MI and checked publication
-   // for raw/consensus modes; historical inference keeps its output format.
-   matrix.write(data, ids, p);
+   {
+      Microarray_Set data;
+      std::unique_ptr<apmi_cuda::CudaResampleScorer> cuda;
+      for (int offset = 0; offset < batch.cudaSeedCount; ++offset)
+      {
+         Parameter p = batch;
+         p.seed += offset;
+         if (!collect)
+            p.outfile = cudaBatchOutputName(p.seed);
+         std::cout << "[BATCH] seed=" << p.seed << std::endl;
+         std::cout << "[MI] CUDA device: " << device << std::endl;
 
-   std::cout << "[DPI_STATS] pre_edges=" << dpiStatistics.preEdges
-             << " pruned_edges=" << dpiStatistics.prunedEdges
-             << " post_edges=" << dpiStatistics.postEdges
-             << " dpi_applied=" << (dpiApplied ? 1 : 0) << std::endl;
+         // Restore the exact starting values and RNG for each seed.
+         data = pristine;
+         std::srand(p.seed);
+         reconstructSeed(p, data, &cuda, collector.get());
+         if (collect && (p.seed % batch.cudaConsensusBatchSize == 0 || p.seed == batch.cudaSeedCount))
+            std::cout << "[COLLECTOR] checkpoint=" << p.seed << std::endl;
+      }
+   }
+
+   if (collect)
+   {
+      // Describe the pooled result with neutral MI settings, as in file replay.
+      final.pvalue = 1.0;
+      final.threshold = 0.0;
+      final.nullModelFile.clear();
+      Matrix matrix;
+      collector->finish(pristine, matrix, final);
+      Transfac transfac = resolveNetworkTFs(final, pristine);
+      finishNetwork(final, pristine, sources, transfac, matrix, {});
+   }
+}
+#endif
+
+void runStandard(int argc, char *argv[])
+{
+   Parameter p = parseParameter(argc, argv);
+#ifdef SJARACNE_ENABLE_CUDA
+   if (p.cudaMi)
+   {
+      const std::string device = apmi_cuda::cudaDeviceDescription();
+      if (p.cudaSeedCount != 0)
+      {
+         runCudaSeedBatch(p, device);
+         return;
+      }
+      std::cout << "[MI] CUDA device: " << device << std::endl;
+   }
+#endif
+   std::srand(p.seed);
+   // Reject existing-file aliases for explicit outputs before processing.
+   // The consensus builder adds manifest raw inputs to this check; the final
+   // check in reconstructSeed also covers generated default filenames.
+   if (p.rawMi || !p.consensusInputs.empty())
+      validateNativeOutputPaths(p, std::vector<std::string>());
+   Microarray_Set data;
+   readExpressionData(p, data);
+   reconstructSeed(p, data);
 }
 
 //------------------------------------------------------------------------------------
@@ -746,6 +931,18 @@ int main(int argc, char *argv[])
 
    try
    {
+      if (std::string(argv[1]) == "--cuda-check")
+      {
+         if (argc != 2)
+            throw std::string("Option '--cuda-check' must be used on its own.");
+#ifdef SJARACNE_ENABLE_CUDA
+         std::cout << apmi_cuda::cudaDeviceDescription() << std::endl;
+         return 0;
+#else
+         throw std::string("CUDA is unavailable in this build. Run 'make -C SJARACNe cuda' "
+                           "and use 'sjaracne-cuda.exe'.");
+#endif
+      }
       runStandard(argc, argv);
    }
    catch (const std::string& s)

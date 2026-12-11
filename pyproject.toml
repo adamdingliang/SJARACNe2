@@ -63,6 +63,7 @@ cache-keys = [
     {file = "MANIFEST.in"}, {file = "README.md"},
     {file = "SJARACNe/Makefile"}, {file = "SJARACNe/src/*.cpp"},
     {file = "SJARACNe/src/*.h"}, {file = "tools/apmi_null_generator.cpp"},
+    {file = "SJARACNe/src/cuda/*"},
     {file = "SJARACNe/*.py"}, {file = "SJARACNe/bin/*.py"},
     {file = "SJARACNe/config/*"}, {file = "SJARACNe/cwl/*.cwl"},
     {file = "SJARACNe/wdl/*"},

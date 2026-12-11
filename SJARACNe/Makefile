@@ -35,6 +35,19 @@ SOURCES := $(shell find $(SRCDIR) -type f -name *.$(SRCEXT))
 HEADERS := $(shell find $(SRCDIR) -type f -name '*.$(HEADEXT)')
 OBJECTS := $(patsubst $(SRCDIR)/%, $(BUILDDIR)/%, $(SOURCES:.$(SRCEXT)=.o))
 
+# Optional CUDA build. Keep CUDA host objects and architecture variants apart
+# from CPU-only objects so a standard package build never needs the toolkit.
+NVCC ?= nvcc
+CUDA_ARCH ?= 86
+NVCCFLAGS ?= -O3 -std=c++17 --fmad=false
+CUDA_CODE := -gencode arch=compute_$(CUDA_ARCH),code=sm_$(CUDA_ARCH)
+CUDA_SOURCE_DIR := $(SRCDIR)/cuda
+CUDA_BUILDDIR := $(BUILDDIR)/cuda/sm_$(CUDA_ARCH)
+CUDA_OBJECTS := $(patsubst $(SRCDIR)/%, $(CUDA_BUILDDIR)/%, $(SOURCES:.$(SRCEXT)=.o))
+CUDA_HEADERS := $(wildcard $(CUDA_SOURCE_DIR)/*.h $(CUDA_SOURCE_DIR)/*.cuh)
+CUDA_TARGET := $(TARGETDIR)/sjaracne-cuda.exe
+CUDA_BUILD_TARGET := $(CUDA_BUILDDIR)/sjaracne-cuda.exe
+
 # Folder Lists
 INCDIRS := $(shell find src/* -name '*.h' -exec dirname {} \; | sort | uniq)
 INCLIST := $(patsubst src/%, -I src/%, $(INCDIRS))
@@ -51,9 +64,34 @@ else
 	CFLAGS += -std=c++11 -stdlib=libc++ -O3
 endif
 
-.PHONY: all clean install distclean
+.PHONY: all cuda clean install distclean
 
 all: $(TARGET) $(NULL_TARGET)
+
+ifeq ($(UNAME_S), Linux)
+cuda: $(CUDA_BUILD_TARGET)
+	@mkdir -p $(TARGETDIR)
+	@if ! cmp -s "$<" "$(CUDA_TARGET)"; then \
+		tmp=$$(mktemp "$(CUDA_TARGET).XXXXXX") || exit; \
+		trap '$(RM) "$$tmp"' EXIT; \
+		cp -p "$<" "$$tmp" && mv -f "$$tmp" "$(CUDA_TARGET)"; \
+	fi
+
+$(CUDA_BUILD_TARGET): $(CUDA_OBJECTS) $(CUDA_BUILDDIR)/apmi_cuda.o
+	$(NVCC) $(CUDA_CODE) $^ -o $@ $(LIB)
+
+$(CUDA_BUILDDIR)/%.o: $(SRCDIR)/%.$(SRCEXT) $(HEADERS) $(CUDA_HEADERS) Makefile
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -std=c++17 -DSJARACNE_ENABLE_CUDA $(INC) -o $@ $<
+
+$(CUDA_BUILDDIR)/apmi_cuda.o: $(CUDA_SOURCE_DIR)/apmi_cuda.cu $(CUDA_HEADERS) Makefile
+	@mkdir -p $(dir $@)
+	$(NVCC) $(NVCCFLAGS) $(CUDA_CODE) -c $< -o $@
+else
+cuda:
+	@echo "The CUDA build requires Linux or WSL."
+	@exit 2
+endif
 
 $(TARGET): $(OBJECTS)
 	@mkdir -p $(TARGETDIR)
@@ -81,7 +119,7 @@ $(OBJECTS) $(NULL_OBJECT): $(HEADERS) Makefile
 $(BUILDDIR)/apmi_null_model.o: $(SRCDIR)/apmi_null_model.h $(SRCDIR)/apmi_pchip_data.h
 
 clean:
-	@echo "Cleaning $(TARGET) and $(NULL_TARGET)..."; $(RM) -r $(BUILDDIR)/* $(TARGET) $(NULL_TARGET)
+	@echo "Cleaning native build outputs..."; $(RM) -r $(BUILDDIR)/* $(TARGET) $(NULL_TARGET) $(CUDA_TARGET)
 
 install: $(TARGET) $(NULL_TARGET)
 	@echo "Installing $(EXECUTABLE) and $(NULL_EXECUTABLE)..."; cp $(TARGET) $(NULL_TARGET) $(INSTALLBINDIR)

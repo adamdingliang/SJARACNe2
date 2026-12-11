@@ -67,11 +67,13 @@ class TestWorkflowCli(unittest.TestCase):
                 prepared = output / 'parameters.json'
                 prepared.write_text(json.dumps({'schema': CLI.PARAMETER_SCHEMA,
                     'runtime': manifest['runtime'], 'parameters': manifest['scientific_options'],
+                    'mi_backend': manifest['mi_backend'],
                     'input_sha256': manifest['original_input_sha256'],
                     'original_input_sha256': manifest['original_input_sha256']}), encoding='utf-8')
                 (output / 'consensus_provenance.json').write_text(json.dumps({
                     'schema': 'sjaracne-consensus-v1', 'returncode': 0,
                     'runtime': manifest['runtime'], 'parameters': manifest['scientific_options'],
+                    'mi_backend': manifest['mi_backend'],
                     'prepared_settings_sha256': CLI.sha256(prepared),
                     'input_sha256': manifest['original_input_sha256'],
                     'raw_hash_verification': {'requested': manifest['verify_raw_hashes'],
@@ -88,12 +90,14 @@ class TestWorkflowCli(unittest.TestCase):
         prepared = run / "parameters.json"
         prepared.write_text(json.dumps({"schema": CLI.PARAMETER_SCHEMA,
             "runtime": manifest["runtime"], "parameters": manifest["scientific_options"],
+            "mi_backend": manifest["mi_backend"],
             "input_sha256": manifest["original_input_sha256"],
             "original_input_sha256": manifest["original_input_sha256"]}), encoding="utf-8")
         values["SJARACNe.parameters"] = str(prepared)
         evidence = run / 'consensus_provenance.json'
         evidence.write_text(json.dumps({'schema': 'sjaracne-consensus-v1', 'returncode': 0,
             'runtime': manifest['runtime'], 'parameters': manifest['scientific_options'],
+            'mi_backend': manifest['mi_backend'],
             'prepared_settings_sha256': CLI.sha256(prepared),
             'input_sha256': manifest['original_input_sha256'],
             'raw_hash_verification': {'requested': manifest['verify_raw_hashes'],
@@ -124,9 +128,88 @@ class TestWorkflowCli(unittest.TestCase):
         record = json.loads((self.output / "sjaracne_run.json").read_text())
         self.assertEqual(record["state"], "complete")
         self.assertEqual(record["engine"], "sprocket")
+        self.assertEqual(record["mi_backend"], "cpu")
+        self.assertNotIn("SJARACNe.cuda_seeds_per_task", job)
         for filename in CLI.FINAL_OUTPUTS.values():
             self.assertTrue((self.output / filename).is_file())
         self.assertLessEqual(CLI.FINAL_OUTPUTS.keys(), record["published_outputs"].keys())
+
+    def test_cuda_backend_is_forwarded_and_scatter_is_serial_in_both_engines(self):
+        variables = mock.patch.dict(CLI.os.environ, {"CUDA_VISIBLE_DEVICES": "0"})
+        variables.start()
+        self.addCleanup(variables.stop)
+        for engine in ("sprocket", "cwl"):
+            with self.subTest(engine=engine), mock.patch.object(CLI, "check_cuda", return_value="NVIDIA test GPU") as probe:
+                self.output = self.root / engine
+                result, launch = self.invoke(self.base[:-1] + [str(self.output), "--engine", engine,
+                                                             "--mi-backend", "cuda", "--no-network-qc"])
+                self.assertEqual(result, 0)
+                probe.assert_called_once_with()
+                manifest = json.loads((self.output / "sjaracne_run.json").read_text())
+                self.assertEqual(manifest["mi_backend"], "cuda")
+                self.assertEqual(manifest["cuda_device"], "NVIDIA test GPU")
+                self.assertNotIn("mi_backend", manifest["scientific_options"])
+                if engine == "sprocket":
+                    self.assertEqual(self.read_job()["SJARACNe.mi_backend"], "cuda")
+                    self.assertEqual(self.read_job()["SJARACNe.cuda_seeds_per_task"], 10)
+                    self.assertEqual(manifest["cuda_seeds_per_task"], 10)
+                    self.assertIn("concurrency = 1", (self.output / "sprocket.toml").read_text())
+                else:
+                    self.assertEqual(self.read_job()["mi_backend"], "cuda")
+                    self.assertNotIn("cuda_seeds_per_task", self.read_job())
+                    command = launch.call_args.args[0]
+                    self.assertNotIn("--parallel", command)
+                    preserved = [value for flag, value in zip(command, command[1:]) if flag == "--preserve-environment"]
+                    self.assertIn("CUDA_VISIBLE_DEVICES", preserved)
+
+    def test_cuda_batch_size_one_uses_the_single_seed_workflow(self):
+        with mock.patch.object(CLI, "check_cuda", return_value="NVIDIA test GPU"):
+            result, _ = self.invoke(self.base + ["--mi-backend", "cuda", "--cuda-seeds-per-task", "1",
+                                                "--no-network-qc"])
+        self.assertEqual(result, 0)
+        self.assertEqual(self.read_job()["SJARACNe.cuda_seeds_per_task"], 1)
+
+    def test_cpu_and_cwl_reject_cuda_batch_size(self):
+        for options in ((), ("--engine", "cwl", "--mi-backend", "cuda")):
+            with self.subTest(options=options):
+                with self.assertRaises(SystemExit):
+                    self.invoke(self.base + ["--cuda-seeds-per-task", "10", "--no-network-qc", *options])
+                self.assertFalse(self.output.exists())
+
+    def test_in_memory_cuda_consensus_rejects_incompatible_options_before_launch(self):
+        cases = (
+            ((), "requires Sprocket with --mi-backend cuda"),
+            (("--engine", "cwl", "--mi-backend", "cuda"), "requires Sprocket with --mi-backend cuda"),
+            (("--mi-backend", "cuda", "--verify-raw-hashes"), "requires raw adjacency files"),
+        )
+        for options, error in cases:
+            with self.subTest(options=options), mock.patch.object(CLI, "check_cuda") as probe, \
+                    mock.patch.object(CLI.sys, "stderr", io.StringIO()) as stderr:
+                with self.assertRaises(SystemExit):
+                    self.invoke(self.base + ["--cuda-in-memory-consensus", "--no-network-qc", *options],
+                                callback=lambda command: self.fail("engine launched"))
+                self.assertIn(error, stderr.getvalue())
+                probe.assert_not_called()
+                self.assertFalse(self.output.exists())
+
+    def test_cuda_workflow_rejects_unsupported_order_and_scheduler_options_early(self):
+        cases = (("--consensus-order", "dpi-first"), ("--jobs", "2"),
+                 ("--sprocket-config", "custom.toml"))
+        for options in cases:
+            with self.subTest(options=options), mock.patch.object(CLI, "check_cuda") as probe:
+                with self.assertRaises(SystemExit):
+                    self.invoke(self.base + ["--mi-backend", "cuda", "--no-network-qc", *options])
+                probe.assert_not_called()
+                self.assertFalse(self.output.exists())
+
+    def test_cuda_preflight_failure_never_runs_or_falls_back_to_cpu(self):
+        with mock.patch.object(CLI, "check_cuda", side_effect=ValueError("no CUDA device")), \
+                mock.patch.object(CLI.sys, "stderr", io.StringIO()) as stderr:
+            with self.assertRaises(SystemExit):
+                self.invoke(self.base + ["--mi-backend", "cuda", "--no-network-qc"],
+                            callback=lambda command: self.fail("engine launched"))
+            self.assertIn("no CUDA device", stderr.getvalue())
+            self.assertFalse(self.output.exists())
 
     def test_qc_defaults_on_and_can_be_disabled_for_both_engines(self):
         for engine, order in (("sprocket", "consensus-first"), ("cwl", "consensus-first"), ("cwl", "dpi-first")):

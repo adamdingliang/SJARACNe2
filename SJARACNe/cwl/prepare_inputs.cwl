@@ -15,7 +15,7 @@ requirements:
     listing:
       - entryname: request.json
         entry: |
-          ${ return JSON.stringify({exp_file: inputs.exp_file.path, probe_file: inputs.probe_file.path, aracne_config_dir: inputs.aracne_config_dir.path, parameters: inputs.scientific_options, bootstrap_num: inputs.bootstrap_num}); }
+          ${ return JSON.stringify({exp_file: inputs.exp_file.path, probe_file: inputs.probe_file.path, aracne_config_dir: inputs.aracne_config_dir.path, parameters: inputs.scientific_options, bootstrap_num: inputs.bootstrap_num, mi_backend: inputs.mi_backend}); }
 # Adapter subcommands are stable interfaces shared with WDL.
 arguments: [prepare, request.json]
 
@@ -25,6 +25,9 @@ inputs:
   aracne_config_dir: Directory
   scientific_options: Any
   bootstrap_num: int
+  mi_backend:
+    type: string
+    default: cpu
 outputs:
   expression:
     type: File

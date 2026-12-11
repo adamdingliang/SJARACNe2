@@ -112,6 +112,8 @@ setup(
             "wdl/*.wdl", "wdl/*.md", "wdl/*.toml",
         ],
     },
+    # CUDA builds use a checkout or source distribution.
+    exclude_package_data={"SJARACNe": ["bin/sjaracne-cuda.exe", "src/cuda/*"]},
     distclass=NativeDistribution,
     cmdclass={
         'build': Build,
