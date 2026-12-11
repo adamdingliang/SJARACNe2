@@ -17,13 +17,15 @@
 namespace apmi_cuda {
 namespace {
 
+// The production launch uses eight lanes per pair, with FP32 MI arithmetic
+// and FP64 split decisions. See apmi_warp.cuh for cooperative scoring.
 constexpr int resampleBlocks = 256;
 constexpr int resampleThreads = 128;
 constexpr int resampleLanes = 8;
 
-// This is the production CPU partition loop with vector storage replaced by
-// views into one private scratch slot. Preserve its stable packing and the
-// order in which the LIFO stack and leaf MI contributions are visited.
+// Standalone thread-per-pair reference port of the CPU partition loop.
+// It preserves stable packing, LIFO traversal, and the order of leaf
+// contributions using one private scratch slot.
 template <bool Trace, typename Real>
 __device__ Result scorePair(const int* x, const int* y, int n, int limit, int* scratch)
 {
@@ -150,6 +152,8 @@ __device__ Result scorePair(const int* x, const int* y, int n, int limit, int* s
     return {score, peak, isfinite(score) ? Status::ok : Status::nonfinite, digest};
 }
 
+// Each launched thread reuses its global scratch slot for successive
+// pairs at grid-size strides. Results are written by pair index.
 template <bool Trace, typename Real>
 __global__ void scoreTile(const int* ranks, int n, int limit, const Pair* pairs,
                           std::size_t pair_count, unsigned char* workspace,
@@ -267,6 +271,9 @@ void validatePairs(const std::vector<Pair>& pairs, std::size_t rows)
     }
 }
 
+// One aligned slot holds the partition stack, observation lists, and one
+// quadrant byte per observation. The 20 extra integers hold four counts and
+// four sets of child bounds for the standalone thread-per-pair scorer.
 std::size_t scratchStride(int n, int limit)
 {
     const auto ints = checkedAdd(checkedAdd(checkedMultiply(6, limit), checkedMultiply(2, n)), 20);
@@ -274,6 +281,8 @@ std::size_t scratchStride(int n, int limit)
     return checkedAdd(bytes, alignof(int) - 1) / alignof(int) * alignof(int);
 }
 
+// Host dispatch for both entry points. Cooperative device kernels are
+// defined in apmi_warp.cuh.
 template <typename Real, bool Trace>
 void launchTile(Mapping mapping, int blocks, int threads, std::size_t shared_bytes,
                 const int* ranks, int n, int limit, const Pair* pairs, std::size_t count,
@@ -322,6 +331,8 @@ std::string cudaDeviceDescription()
            std::to_string(driver / 1000) + "." + std::to_string(driver % 1000 / 10) + ")";
 }
 
+// Owns the resident ranks, one reusable global scratch slot per launched
+// group, and fixed-size device I/O buffers for the caller's pair tiles.
 class CudaResampleScorer::State {
 public:
     State(const std::vector<int>& ranks, int n, int limit)
@@ -350,6 +361,8 @@ public:
         if (pairs.empty())
             return;
 
+        // Ranks are already resident. Upload this tile's pair IDs, score
+        // them, and synchronously return the results in input order.
         checkCuda(cudaMemcpy(devicePairs.get(), pairs.data(), pairs.size() * sizeof(Pair),
                              cudaMemcpyHostToDevice), "upload CUDA AP-MI pair tile");
         launchTile<float, false>(Mapping::subwarp8, resampleBlocks, resampleThreads, 0,
@@ -394,6 +407,8 @@ void CudaResampleScorer::score(const std::vector<Pair>& pairs, std::vector<Resul
     state->score(pairs, out);
 }
 
+// The standalone path chooses a mapping, precision, and scratch placement
+// and measures each phase using the same underlying tile launch.
 GpuTimings scoreGpu(const std::vector<int>& ranks, int n, int limit,
                     const std::vector<Pair>& pairs, int blocks, int threads,
                     std::size_t tile_pairs, bool trace, std::vector<Result>& out,

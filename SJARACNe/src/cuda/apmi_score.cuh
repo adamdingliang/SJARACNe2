@@ -18,8 +18,9 @@ __device__ inline Real scoreLog(Real value)
         return ::log(value);
 }
 
-// Preserve the CPU's multiply, divide, logarithm, and multiply order.
-// Real changes the score arithmetic only; the split test remains in FP64.
+// Return count * ln(count / area) for one nonempty leaf. nx and ny are the
+// inclusive widths of its rank bounds. Form the area before dividing, as in
+// the CPU scorer. Real controls the score arithmetic, including the logarithm.
 template <typename Real>
 __device__ inline Real leafContribution(int count, int nx, int ny)
 {
@@ -28,6 +29,7 @@ __device__ inline Real leafContribution(int count, int nx, int ny)
     return population * scoreLog(population / area);
 }
 
+// Apply the CPU normalization, sum / n + ln(n), in score precision Real.
 template <typename Real>
 __device__ inline Real finishScore(Real sum, int n)
 {

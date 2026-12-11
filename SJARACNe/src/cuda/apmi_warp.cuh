@@ -26,6 +26,8 @@ struct Quadrants {
     unsigned masks[4];
 };
 
+// Return one mask of participating lanes for each quadrant. Tail lanes vote
+// with quadrant == -1, so they contribute to none of the counts.
 __device__ inline Quadrants voteQuadrants(int quadrant, unsigned group_mask)
 {
     Quadrants votes{};
@@ -35,8 +37,9 @@ __device__ inline Quadrants voteQuadrants(int quadrant, unsigned group_mask)
     return votes;
 }
 
-// All writers target disjoint positions. Offsets advance in tile order, and
-// the popcount of lower lanes gives each observation its stable in-tile rank.
+// Reproduce the CPU's stable packing. Each quadrant's offset accounts for
+// earlier tiles, and the count of matching lower lanes accounts for earlier
+// observations in this tile. Every writer gets a distinct output position.
 __device__ inline void scatterObservation(int* destination, int observation, int quadrant,
                                          unsigned lower_lanes, const Quadrants& votes,
                                          const int* counts, const int* offsets)
@@ -48,10 +51,19 @@ __device__ inline void scatterObservation(int* destination, int observation, int
     }
 }
 
+// Score one pair of rank rows in observation order. This follows
+// computeAdaptivePartitionMI in ../apmi.cpp. All Width lanes count and pack
+// observations. Lane zero owns the split decision, stack writes, and MI sum.
+// Real selects the score precision. Trace records the visits for CPU parity tests.
 template <bool Trace, typename Real, int Width>
 __device__ Result scoreWarp(const int* x, const int* y, int n, int limit, int* scratch, int lane,
                             unsigned group_mask, unsigned lower_lanes)
 {
+    // Map the CPU workspace arrays into the group's scratch slice. For each
+    // pending partition, poc/kon bound its inclusive range in poradi and marg
+    // stores inclusive rank bounds (xmin, ymin, xmax, ymax). poradi contains
+    // 1-based observation IDs. apor and quadrant_scratch save a parent that
+    // spans multiple tiles.
     int* poc = scratch;
     int* kon = poc + limit;
     int* marg = kon + limit;
@@ -69,6 +81,7 @@ __device__ Result scoreWarp(const int* x, const int* y, int n, int limit, int* s
         poradi[i] = i + 1;
     __syncwarp(group_mask);
 
+    // pending is the CPU's npar, the number of entries in the LIFO stack.
     int pending = 1;
     int peak = 1;
     bool root = true;
@@ -91,6 +104,9 @@ __device__ Result scoreWarp(const int* x, const int* y, int n, int limit, int* s
         int observation = 0;
         int quadrant = -1;
 
+        // Each lane classifies one observation per tile. The ballot masks
+        // give every lane the same quadrant counts (NN on the CPU). A parent
+        // that fits in one tile keeps its observations and votes in registers.
         for (int tile = 0; tile < size; tile += Width) {
             const int i = tile + lane;
             quadrant = -1;
@@ -109,6 +125,8 @@ __device__ Result scoreWarp(const int* x, const int* y, int n, int limit, int* s
                 counts[q] += __popc(votes.masks[q]);
         }
 
+        // The root always splits. Later partitions split when the chi-square
+        // statistic exceeds 7.8 in FP64, as on CPU. Broadcast the decision.
         int split = root;
         if (!root) {
             if (lane == 0) {
@@ -125,8 +143,8 @@ __device__ Result scoreWarp(const int* x, const int* y, int n, int limit, int* s
         }
         root = false;
 
-        // Readers must finish the parent snapshot before any lane replaces
-        // its portion of poradi. Trace also reads the other lanes' snapshot.
+        // Finish reading the parent before any lane overwrites poradi.
+        // The optional trace has lane zero read the entire parent snapshot.
         __syncwarp(group_mask);
         if constexpr (Trace) {
             if (lane == 0) {
@@ -154,6 +172,8 @@ __device__ Result scoreWarp(const int* x, const int* y, int n, int limit, int* s
             continue;
         }
 
+        // Reserve ranges in quadrant order for children with more than two
+        // observations. The other nonempty children are scored immediately below.
         int offsets[4];
         int next = first - 1;
         int child_count = 0;
@@ -165,6 +185,8 @@ __device__ Result scoreWarp(const int* x, const int* y, int n, int limit, int* s
                 next += counts[q];
             }
         }
+        // Replace the parent entry with its children. Check the resulting
+        // stack size before writing any children into the workspace.
         const int next_pending = current + child_count;
         if (next_pending > limit)
             return {0.0, limit, Status::overflow, digest};
@@ -192,8 +214,8 @@ __device__ Result scoreWarp(const int* x, const int* y, int n, int limit, int* s
 
         if (lane == 0) {
             int slot = current;
-            // Preserve the CPU's push and leaf accumulation order so the
-            // most recently pushed quadrant is visited first.
+            // Push larger children and score small leaves in quadrant order,
+            // as on the CPU. The LIFO stack visits the last child pushed first.
             #pragma unroll
             for (int q = 0; q < 4; ++q) {
                 const int child_xmin = q < 2 ? xmin : xmid + 1;
@@ -225,6 +247,8 @@ __device__ Result scoreWarp(const int* x, const int* y, int n, int limit, int* s
 
 } // namespace warp_detail
 
+// Partition warps into Width-lane groups. Each group scores a sequence of pairs
+// with a grid-stride loop, reusing its scratch slice. Lane zero writes the result.
 template <bool Trace, typename Real, int Width = 32>
 __global__ void scoreWarpTile(const int* ranks, int n, int limit, const Pair* pairs,
                               std::size_t pair_count, unsigned char* workspace,

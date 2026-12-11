@@ -10,6 +10,22 @@ tiles of pair IDs and results. The benchmark compiles the same
 estimator from `SJARACNe/src/apmi.cpp` for comparison. The standalone build
 enables the native AP-MI capture and CPU trace hooks for testing.
 
+## How CUDA follows the CPU scorer
+
+The workflow's `CudaResampleScorer::score` sends a tile of gene-pair IDs to
+`scoreWarpTile`. That kernel assigns eight lanes to each pair and calls
+`scoreWarp` on its two rank rows. [Host scorer](../../SJARACNe/src/cuda/apmi_cuda.cu) · [Device scorer](../../SJARACNe/src/cuda/apmi_warp.cuh)
+
+| Step | CPU and CUDA behavior |
+| --- | --- |
+| Count and split | Use the midpoint of each rank axis to define the four quadrants. Always split the root. For later partitions, split when the FP64 chi-square statistic exceeds 7.8. CUDA uses lane votes for the quadrant counts. |
+| Pack and visit | Pack children with more than two observations in quadrant order, preserving observation order within each child. Visit them last-in, first-out. The reported maximum `Npar` measures peak pending stack entries. |
+| Score leaves | Add a contribution for each unsplit partition and each nonempty child with one or two observations. Normalize the sum in the same order as the CPU scorer. The workflow computes these scores in FP32, so the MI weights can differ from CPU FP64. |
+
+The self-test compares partition trace fingerprints with the C++ reference.
+The trace records each visited partition's bounds, observation order,
+quadrant counts, and split decision. [C++ reference](../../SJARACNe/src/apmi.cpp)
+
 ## Build and check
 
 From the repository root on Linux or WSL2, with GNU Make, a C++17 compiler,
