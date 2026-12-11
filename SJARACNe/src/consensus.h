@@ -12,7 +12,7 @@ class Matrix;
 
 /**
  * Accumulate one supporting weight per directed edge per seed, in seed order.
- * Both native raw-graph ingestion and in-memory CUDA consensus use this tally.
+ * Native raw-graph ingestion and in-memory CPU and CUDA consensus use this tally.
  * A failed addition may leave partial state. Abandon this accumulator on error.
  */
 class ConsensusAccumulator

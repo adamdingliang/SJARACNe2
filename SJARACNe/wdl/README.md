@@ -1,7 +1,7 @@
 # SJARACNe2 WDL 1.3 / Sprocket workflow
 
 The default local engine is **Sprocket 0.32.0** with WDL 1.3. It prepares inputs,
-scatters seeded MI reconstructions, then runs native consensus/DPI and annotates
+runs seeded MI reconstructions, then applies consensus/DPI and annotates
 the final graph. The `sjaracne` command and `SJARACNe/` source paths are retained.
 
 ## Local use
@@ -179,9 +179,10 @@ Optional scientific inputs include `sampling_method`, `subsample_spec`, `depth`,
 `consensus_order`. Replacement and unique-sampling inputs cannot be combined.
 `aracne_config_dir` selects a configuration directory.
 
-The operational input `SJARACNe.verify_raw_hashes` defaults to `false`. To add
-fresh graph-byte verification to either order, including legacy, add this entry
-to the input JSON:
+The current consensus-first workflow accumulates retained scores on the CPU
+in seed order. Set `SJARACNe.write_raw_graphs: true` to retain raw graph files.
+DPI-first and legacy runs continue to use files. To retain and verify the
+raw graphs, set:
 
 ```json
 {
@@ -198,10 +199,30 @@ The local backend runs trusted tasks directly on the host, without container
 isolation. CLI defaults are four task slots (`--jobs`) and a 16-GiB scheduling
 budget (`--memory`); `--serial` uses one slot. Task requests are 2 GiB for
 preparation, 4 GiB per reconstruction and 8 GiB for consensus, adjustable with
-`--prepare-memory`, `--inference-memory` and `--consensus-memory`. Requests are
-scheduling reservations, not measured peaks or hard limits.
+`--prepare-memory`, `--inference-memory` and `--consensus-memory`. For
+in-memory CPU runs the CLI uses up to `--jobs` reconstruction workers as
+the memory budget permits. The combined task reserves at least the consensus
+request and the sum of the active workers' inference requests. With a custom
+backend configuration the CLI uses one collector worker. Direct WDL jobs
+can set `SJARACNe.consensus_workers` and size `SJARACNe.consensus_memory`
+for both inference and the tally.
 
 The direct-WDL configuration uses two CPUs/two scatter slots and 16 GiB.
+
+### Sprocket scratch
+
+Add `--write-raw-graphs -tmp "$HOME/sjaracne-scratch"` to `sjaracne local`
+in Bash on Linux or WSL to retain raw graphs on that filesystem. The
+`-tmp` path also selects scratch for in-memory runs. Sprocket creates a
+fresh child for each run and retains its work files. The `-o` directory
+receives the published network and reports. Find the scratch child in
+`engine_output_dir` in `sjaracne_run.json`.
+
+On Windows, open Ubuntu from PowerShell with `wsl.exe -d Ubuntu` and run
+the Linux command there. In WSL, keep scratch under the Linux home directory
+for faster file I/O. Use a mounted path such as `/mnt/c/Users/your-name/results`
+for `-o` if the final files should be on the Windows drive.
+[Microsoft WSL storage guidance](https://learn.microsoft.com/en-us/windows/wsl/filesystems#file-storage-and-performance-across-file-systems)
 
 ### CUDA inference
 
@@ -219,33 +240,18 @@ set `SJARACNe.mi_backend` to `cuda` in the WDL job inputs. Use a local
 backend configuration with `[run.workflow.scatter]` set to
 `concurrency = 1` for a single GPU. The CLI generates this setting
 automatically for `--mi-backend cuda` on the trusted local backend.
-CUDA tasks default to 10 sequential seeds per native process. Set
-`SJARACNe.cuda_seeds_per_task` in a direct WDL job or use
-`--cuda-seeds-per-task` on the CLI to override the batch size. Each seed
-still produces its own adjacency and provenance. The final batch can be
-shorter, and the workflow collects the per-seed files before consensus.
-`--sprocket-config` selects a trusted custom backend configuration, which owns
-concurrency and the overall budget; do not combine it with `--jobs` or `--serial`.
-Per-task memory requests still enter WDL.
-
-To use in-memory consensus, set `SJARACNe.cuda_in_memory_consensus: true`
-in a CUDA job or pass `--cuda-in-memory-consensus` to the local CLI.
-Sprocket runs inference and consensus in one task. The native process
-folds each seed in numeric order into a CPU accumulator, which needs
-12 bytes per source and target slot plus container overhead. Size
-`consensus_memory` for both inference and the accumulator. The
-`adjacencies` output is empty in this mode. `consensus_provenance`
-records seed receipts and the completed batch boundaries set by
-`cuda_seeds_per_task`. The tally exists for the life of the task,
-so a failed attempt restarts at seed 1. Use file-backed runs to
-retain raw graphs or verify their hashes.
+In-memory runs keep one CUDA process across all seeds. With
+`--write-raw-graphs`, CUDA tasks default to ten sequential seeds per
+process and each seed writes its own graph and provenance. Use
+`--cuda-seeds-per-task` or `SJARACNe.cuda_seeds_per_task` to change the
+file-backed batch size or the interval for recording batch completion in memory.
 
 CUDA uses eight lanes per pair, FP32 MI scoring and FP64 partition
 decisions. Small scoring differences can change cutoff or DPI decisions.
-Local CWL supports file-backed CUDA with `--engine cwl` and the current profile.
+Local CWL supports both modes with `--engine cwl` and the current profile.
 
 These WSL2 TF benchmarks used 100 resamples, K20, consensus-first DPI
-and network QC. CPU ran four concurrent single-threaded tasks. File-backed
+and network QC. File-backed CPU ran four concurrent single-threaded tasks. File-backed
 CUDA ran ten seeds per task on one RTX 3060.
 
 | Dataset | CPU | File-backed CUDA | Speedup | CPU-only / CUDA-only edges |
@@ -253,6 +259,13 @@ CUDA ran ten seeds per task on one RTX 3060.
 | BRCA100 | 27m 02s | 9m 11s | 2.95× | 1 / 0 |
 | TCGA-LUAD | 1h 29m 13s | 46m 04s | 1.94× | 2 / 4 |
 | TCGA-BLCA | 1h 13m 23s | 39m 44s | 1.85× | 3 / 3 |
+
+Moving the file-backed TCGA-LUAD run's [Sprocket scratch](#sprocket-scratch)
+from `/mnt/c` to WSL ext4 reduced wall time from 46m 04s to 34m 20s
+(1.34× faster). The estimated resampling span fell from 33m 02s to 23m 40s.
+Both final network files were byte-identical, and all 100 raw graphs matched
+after excluding their two path headers.
+[Scratch benchmark](https://github.com/adamdingliang/SJARACNe2/issues/35)
 
 The TCGA-LUAD in-memory run took 25m 06s and produced byte-identical final
 networks compared with file-backed CUDA. Peak process RSS was 1.48 GiB
@@ -274,16 +287,16 @@ Direct outputs include `out_dir` (the enhanced network **file**),
 `outputs.json` for their paths. See the [output formats](../../README.md#outputs).
 
 Preparation records runtime, native, configuration and normalized input hashes.
-Each seed records its settings and graph SHA-256. Consensus always checks ordered
-successful seeds and matching fingerprints; by default it records producer
-hashes without rereading graphs to recompute them. `--verify-raw-hashes` enables
-that extra comparison. Input/settings/runtime and final-output checks remain in
-place, as do native format checks. The receipt records the verification policy.
+In-memory runs publish an empty `adjacencies` list and record the seed
+receipts and completed batch boundaries in `consensus_provenance`.
+The tally lives for the duration of the task. A failed attempt restarts at seed 1.
+File-backed runs record each graph's producer SHA-256. `--verify-raw-hashes`
+also recomputes those hashes before consensus. Both modes check seed order,
+input/settings/runtime fingerprints and final-output hashes.
 See [hash verification](../../docs/native_consensus_before_dpi.md#optional-raw-graph-hash-verification).
 
-Consensus-first passes existing graph paths directly to C++, without aggregation
-caches, adjacency staging copies or an intermediate candidate graph. Scatter
-still writes/localizes raw graphs. Empty graphs count as resamples. Enhancement
+File-backed consensus-first passes the graph paths directly to the native
+accumulator. Empty graphs count as resamples in both modes. Enhancement
 uses the full original expression matrix; its regression p-value is not an MI or
 consensus-edge probability. Publication checks final provenance and all four
 output hashes. Input transformation, filtering and hub reordering are not added;

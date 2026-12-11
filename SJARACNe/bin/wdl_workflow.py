@@ -131,13 +131,45 @@ def validate_mi_backend(backend, parameters):
     return backend
 
 
-def validate_collector_mode(enabled, mi_backend):
-    """Check the execution mode separately from scientific parameters."""
-    if type(enabled) is not bool:
-        raise ValueError("cuda_in_memory_consensus must be a Boolean")
-    if enabled and mi_backend != "cuda":
-        raise ValueError("In-memory consensus requires the CUDA backend")
-    return enabled
+def collector_configuration(request, parameters, mi_backend):
+    """Resolve and validate the operational settings bound to the collector."""
+    enabled = request.get("in_memory_consensus")
+    cuda_enabled = request.get("cuda_in_memory_consensus")
+    write_raw = request.get("write_raw_graphs")
+    verify = request.get("verify_raw_hashes", False)
+    for name, value in (("in_memory_consensus", enabled), ("cuda_in_memory_consensus", cuda_enabled),
+                        ("write_raw_graphs", write_raw), ("verify_raw_hashes", verify)):
+        if value is not None and type(value) is not bool:
+            raise ValueError(name + " must be a Boolean")
+    if cuda_enabled and mi_backend != "cuda":
+        raise ValueError("cuda_in_memory_consensus requires the CUDA backend")
+    if enabled is None:
+        enabled = cuda_enabled if cuda_enabled is not None else write_raw is False
+    if cuda_enabled is not None and cuda_enabled != enabled:
+        raise ValueError("Conflicting CUDA and in-memory consensus settings")
+    if write_raw is not None and write_raw == enabled:
+        raise ValueError("Conflicting raw-graph and in-memory consensus settings")
+
+    cuda_batch_size = request.get("cuda_seeds_per_task")
+    if cuda_batch_size is not None:
+        if mi_backend != "cuda":
+            raise ValueError("cuda_seeds_per_task requires the CUDA backend")
+        integer(cuda_batch_size, "cuda_seeds_per_task")
+    if not enabled:
+        return {}
+    if parameters["consensus_order"] != "consensus-first":
+        raise ValueError("In-memory consensus requires consensus-first")
+    if verify:
+        raise ValueError("Raw-hash verification requires writing raw graphs")
+    workers = integer(request.get("consensus_workers", 1), "consensus_workers")
+    if mi_backend == "cuda" and workers != 1:
+        raise ValueError("In-memory CUDA consensus requires one worker")
+    workers = min(workers, parameters["bootstrap_num"])
+    batch_size = (cuda_batch_size or 10) if mi_backend == "cuda" else workers
+    config = {"in_memory_consensus": True, "consensus_workers": workers, "consensus_batch_size": batch_size}
+    if mi_backend == "cuda":
+        config.update(cuda_in_memory_consensus=True, cuda_seeds_per_task=batch_size)
+    return config
 
 
 def cuda_executable():
@@ -220,12 +252,7 @@ def prepare(request):
     if "bootstrap_num" in request and integer(request["bootstrap_num"], "bootstrap_num") != parameters["bootstrap_num"]:
         raise ValueError("Scatter bootstrap_num differs from the scientific settings")
     mi_backend = validate_mi_backend(request.get("mi_backend", "cpu"), parameters)
-    collector = validate_collector_mode(request.get("cuda_in_memory_consensus", False), mi_backend)
-    batch_size = request.get("cuda_seeds_per_task")
-    if batch_size is not None:
-        if mi_backend != "cuda":
-            raise ValueError("cuda_seeds_per_task requires the CUDA backend")
-        integer(batch_size, "cuda_seeds_per_task")
+    collector = collector_configuration(request, parameters, mi_backend)
     fingerprint = runtime_fingerprint(request.get("aracne_config_dir"), mi_backend)
     validate_inputs(str(expression), str(hubs), "hub_overlap_validation.txt")
     normalize_lf(expression, "expression.exp")
@@ -236,8 +263,7 @@ def prepare(request):
         "input_sha256": {"exp_file": sha256("expression.exp"), "probe_file": sha256("hubs.txt")},
         "original_input_sha256": {"exp_file": sha256(expression), "probe_file": sha256(hubs)},
     }
-    if collector:
-        settings.update(cuda_in_memory_consensus=True, cuda_seeds_per_task=batch_size or 10)
+    settings.update(collector)
     write_json("parameters.json", settings)
 
 
@@ -282,7 +308,7 @@ def adjacency_name(seed):
     return "TF_run_{:03d}.adj".format(integer(seed, "seed"))
 
 
-def native_command(request, parameters, mi_backend="cpu", *, collector_batch_size=None):
+def native_command(request, parameters, mi_backend="cpu", *, collector=None):
     """Build literal native argv from resolved options and a bounded seed.
 
     The same hub file supplies reconstruction sources (``-s``) and regulator
@@ -294,7 +320,7 @@ def native_command(request, parameters, mi_backend="cpu", *, collector_batch_siz
         request (dict): Staged input paths, ``seed`` and optional native config.
         parameters (dict): Scientific options resolved during preflight.
         mi_backend (str): Inference backend bound to the prepared settings.
-        collector_batch_size (int or None): Seeds per in-memory checkpoint.
+        collector (dict or None): In-memory execution settings.
 
     Returns:
         list: Native executable and arguments for one reconstruction.
@@ -305,10 +331,10 @@ def native_command(request, parameters, mi_backend="cpu", *, collector_batch_siz
     seed = integer(request["seed"], "seed", maximum=parameters["bootstrap_num"])
     config = request.get("aracne_config_dir") or str(PACKAGE / "config")
     mi_backend = validate_mi_backend(mi_backend, parameters)
-    if collector_batch_size is not None and (mi_backend != "cuda" or seed != 1):
-        raise ValueError("In-memory consensus requires CUDA with a seed range starting at one")
+    if collector and seed != 1:
+        raise ValueError("In-memory consensus requires a seed range starting at one")
     binary = cuda_executable() if mi_backend == "cuda" else PACKAGE / "bin/sjaracne.exe"
-    output = "consensus.adj" if collector_batch_size is not None else adjacency_name(seed)
+    output = "consensus.adj" if collector else adjacency_name(seed)
     command = [str(binary),
                "-i", request["exp_file"], "-l", request["probe_file"], "-s", request["probe_file"],
                "-p", str(parameters["p_value_bootstrap"]), "-a", "adaptive_partitioning", "-H", config,
@@ -321,9 +347,10 @@ def native_command(request, parameters, mi_backend="cpu", *, collector_batch_siz
         command += ["-u", parameters["subsample_spec"]]
     if parameters["apmi_null_model"] == "pchip":
         command += ["-M", "pchip"]
-    if collector_batch_size is not None:
-        command += ["--cuda-seed-count", str(parameters["bootstrap_num"]),
-                    "--cuda-consensus-batch-size", str(collector_batch_size),
+    if collector:
+        command += ["--consensus-seed-count", str(parameters["bootstrap_num"]),
+                    "--consensus-batch-size", str(collector["consensus_batch_size"]),
+                    "--consensus-workers", str(collector["consensus_workers"]),
                     "--min-recurrence", str(parameters["min_recurrence"])]
         return command + native_dpi_arguments(parameters)
     if parameters["consensus_order"] == "consensus-first":
@@ -363,7 +390,9 @@ def inference_provenance(seed, command, returncode, settings, settings_digest, s
             provenance["adjacency_sha256"] = sha256(output)
             provenance["adjacency_size_bytes"] = output.stat().st_size
         else:
-            provenance.update(cuda_in_memory_consensus=True, collected_edges=collected_edges)
+            provenance.update(in_memory_consensus=True, collected_edges=collected_edges)
+            if mi_backend == "cuda":
+                provenance["cuda_in_memory_consensus"] = True
     return provenance
 
 
@@ -416,12 +445,12 @@ def split_batch_stdout(path, seeds, *, require_markers=False):
                 seed_index = len(logs)
                 if (seed_index >= len(seeds)
                         or line.strip() != CUDA_BATCH_SEED_PREFIX + str(seeds[seed_index])):
-                    raise RuntimeError("CUDA batch reported unexpected seed markers")
+                    raise RuntimeError("Native batch reported unexpected seed markers")
                 current = logs[seeds[seed_index]] = []
             if current is not None:
                 current.append(line)
     if len(logs) != len(seeds):
-        raise RuntimeError("CUDA batch did not report every requested seed")
+        raise RuntimeError("Native batch did not report every requested seed")
     return logs
 
 
@@ -490,19 +519,21 @@ def collector_events(logs, batch_size):
         events = [line.strip() for line in lines if line.startswith(COLLECTOR_PREFIX)]
         completed = COLLECTOR_SEED.fullmatch(events[0]) if events else None
         if completed is None or int(completed[1]) != seed:
-            raise RuntimeError("CUDA collector did not report a fold for seed {}".format(seed))
+            raise RuntimeError("Native collector did not report a fold for seed {}".format(seed))
         counts[seed] = int(completed[2])
         expected = []
         if seed % batch_size == 0 or seed == len(logs):
             expected.append(COLLECTOR_PREFIX + "checkpoint=" + str(seed))
             checkpoints.append(seed)
         if events[1:] != expected:
-            raise RuntimeError("CUDA collector reported unexpected checkpoint events for seed {}".format(seed))
+            raise RuntimeError("Native collector reported unexpected checkpoint events for seed {}".format(seed))
     return counts, checkpoints
 
 
 def write_collector_receipts(logs, stderr, counts, batch_size, command, settings, settings_digest):
     """Publish seed logs and receipts for confirmed in-memory folds."""
+    cuda = settings.get("mi_backend") == "cuda"
+    batch_key = "cuda_batch" if cuda else "collector_batch"
     receipts, seed_stdout, seed_stderr, resamples = [], [], [], []
     for seed, lines in logs.items():
         stdout_path = Path(f"native.{seed:03d}.stdout.txt")
@@ -518,12 +549,14 @@ def write_collector_receipts(logs, stderr, counts, batch_size, command, settings
             raise RuntimeError(receipt["error"] + f" for seed {seed}")
         first = (seed - 1) // batch_size * batch_size + 1
         batch = {"first_seed": first, "seed_count": min(batch_size, len(logs) - first + 1)}
-        receipt["cuda_batch"] = batch
+        receipt[batch_key] = batch
         receipts.append((receipt_path, receipt))
         seed_stdout.append(stdout_path)
         seed_stderr.append(stderr_path)
-        resamples.append({"seed": seed, "collected_edges": counts[seed],
-                          "cuda_device": receipt["cuda_device"], "cuda_batch": batch})
+        resample = {"seed": seed, "collected_edges": counts[seed], batch_key: batch}
+        if cuda:
+            resample["cuda_device"] = receipt["cuda_device"]
+        resamples.append(resample)
 
     for path, receipt in receipts:
         write_json(path, receipt)
@@ -553,18 +586,17 @@ def write_consensus_completion(provenance):
     write_json("consensus_provenance.json", provenance)
 
 
-def in_memory_consensus(request, settings, settings_digest):
-    """Use one native CUDA process to reconstruct, fold and prune all seeds."""
-    if request.get("verify_raw_hashes", False) or request["adjacencies"] or request["run_provenance"]:
-        raise ValueError("In-memory consensus takes no raw adjacency files or raw-hash verification")
-    batch_size = integer(request["cuda_seeds_per_task"], "cuda_seeds_per_task")
-    if batch_size != settings.get("cuda_seeds_per_task"):
-        raise ValueError("Collector batch size differs from the prepared settings")
+def in_memory_consensus(request, settings, settings_digest, collector):
+    """Use one native process to reconstruct, fold and prune all seeds."""
+    if request["adjacencies"] or request["run_provenance"]:
+        raise ValueError("In-memory consensus takes no raw adjacency files or producer receipts")
+    batch_size = collector["consensus_batch_size"]
     parameters = settings["parameters"]
-    command = native_command(dict(request, seed=1), parameters, "cuda", collector_batch_size=batch_size)
-    provenance = {"schema": "sjaracne-consensus-v1", "runtime": settings["runtime"], "mi_backend": "cuda",
+    mi_backend = settings.get("mi_backend", "cpu")
+    command = native_command(dict(request, seed=1), parameters, mi_backend, collector=collector)
+    provenance = {"schema": "sjaracne-consensus-v1", "runtime": settings["runtime"], "mi_backend": mi_backend,
                   "parameters": parameters, "prepared_settings_sha256": settings_digest,
-                  "input_sha256": settings["input_sha256"], "adjacencies": [], "cuda_in_memory_consensus": True,
+                  "input_sha256": settings["input_sha256"], "adjacencies": [], **collector,
                   "raw_hash_verification": {"requested": False, "performed": False, "method": "not-applicable"}}
     run_native_consensus(command, provenance)
     stdout_path = Path("consensus.native.stdout.txt")
@@ -591,7 +623,7 @@ def consensus(request):
     Consensus-first passes the existing localized files to
     the native accumulator and DPI in one invocation. DPI-first retains the
     historical Python selector. Only final networks are enhanced from the full
-    expression matrix. The opt-in CUDA collector folds seeds without raw
+    expression matrix. The in-memory collector folds seeds without raw
     adjacency files. Successful completion hashes all four retained outputs.
 
     Args:
@@ -611,12 +643,12 @@ def consensus(request):
     settings = checked_settings(request)
     parameters = settings["parameters"]
     mi_backend = settings.get("mi_backend", "cpu")
-    collector = validate_collector_mode(request.get("cuda_in_memory_consensus", False), mi_backend)
-    if collector != settings.get("cuda_in_memory_consensus", False):
-        raise ValueError("In-memory consensus mode differs from the prepared settings")
+    collector = collector_configuration(request, parameters, mi_backend)
+    if collector != collector_configuration(settings, parameters, mi_backend):
+        raise ValueError("In-memory consensus execution settings differ from the prepared settings")
     settings_sha256 = sha256(request["settings"])
     if collector:
-        in_memory_consensus(request, settings, settings_sha256)
+        in_memory_consensus(request, settings, settings_sha256, collector)
         return
     adjacencies, provenance_files = request["adjacencies"], request["run_provenance"]
     n = parameters["bootstrap_num"]

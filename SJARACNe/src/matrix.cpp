@@ -47,7 +47,7 @@
 #include "cuda/apmi_cuda.h"
 #endif
 
-int maxNpar = 0; // maximum observed value of npar
+static thread_local int maxNpar = 0; // maximum observed npar during this thread's reconstruction
 
 //------------------------------------------------------------------------------------
 
@@ -2510,7 +2510,8 @@ void Microarray_Set::createEdgeMatrix(int maNum, Matrix& matrix, double threshol
                                       int controlId, double noise2, int nparLimit,
                                       const std::vector<int>& ids,
                                       const std::vector<int> *arrays, bool useCuda,
-                                      std::unique_ptr<apmi_cuda::CudaResampleScorer> *cudaCache) const
+                                      std::unique_ptr<apmi_cuda::CudaResampleScorer> *cudaCache,
+                                      std::ostream& log) const
 {
    // if controlId == -1, there is no constraint (use all arrays to compute the
    // mutual information; if ids.size == 0, all genes will be computed; otherwise,
@@ -2579,9 +2580,9 @@ void Microarray_Set::createEdgeMatrix(int maNum, Matrix& matrix, double threshol
    }
 
    std::time(&t2);
-   std::cout << "[MI] Cached ranks for " << numRankedMarkers << " genes x " << maNum
-             << " observations in " << std::difftime(t2, t1) << " seconds ("
-             << rankCacheMiB << " MiB)." << std::endl;
+   log << "[MI] Cached ranks for " << numRankedMarkers << " genes x " << maNum
+       << " observations in " << std::difftime(t2, t1) << " seconds ("
+       << rankCacheMiB << " MiB)." << std::endl;
 
 #ifdef SJARACNE_APMI_BENCH_CAPTURE
    if (const char* path = std::getenv("SJARACNE_APMI_CAPTURE"))
@@ -2710,8 +2711,7 @@ void Microarray_Set::createEdgeMatrix(int maNum, Matrix& matrix, double threshol
       if ((symmetric || includeSource) && (i + 1) % step == 0)
       {
          std::time(&t2);
-         std::cout << 10 * (i + 1) / step << "%, time: "
-                   << std::difftime(t2, t1) << std::endl;
+         log << 10 * (i + 1) / step << "%, time: " << std::difftime(t2, t1) << std::endl;
       }
    }
 
@@ -2722,5 +2722,5 @@ void Microarray_Set::createEdgeMatrix(int maNum, Matrix& matrix, double threshol
    matrix.compactRows();
 
    std::time(&t2);
-   std::cout << "Gene: " << count << " Time: " << std::difftime(t2, t1) << std::endl;
+   log << "Gene: " << count << " Time: " << std::difftime(t2, t1) << std::endl;
 }

@@ -57,6 +57,7 @@ BUILDLIST := $(patsubst src/%, $(BUILDDIR)/%, $(INCDIRS))
 CFLAGS := -c -pipe -g -Wall -W -fPIC
 INC := -I src $(INCLIST) -I /usr/local/include
 LIB := -L /usr/local/lib
+THREAD_FLAGS := -pthread
 
 ifeq ($(UNAME_S), Linux)
 	CFLAGS += -O3
@@ -78,11 +79,11 @@ cuda: $(CUDA_BUILD_TARGET)
 	fi
 
 $(CUDA_BUILD_TARGET): $(CUDA_OBJECTS) $(CUDA_BUILDDIR)/apmi_cuda.o
-	$(NVCC) $(CUDA_CODE) $^ -o $@ $(LIB)
+	$(NVCC) $(CUDA_CODE) -Xcompiler=$(THREAD_FLAGS) $^ -o $@ $(LIB)
 
 $(CUDA_BUILDDIR)/%.o: $(SRCDIR)/%.$(SRCEXT) $(HEADERS) $(CUDA_HEADERS) Makefile
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -std=c++17 -DSJARACNE_ENABLE_CUDA $(INC) -o $@ $<
+	$(CC) $(CFLAGS) $(THREAD_FLAGS) -std=c++17 -DSJARACNE_ENABLE_CUDA $(INC) -o $@ $<
 
 $(CUDA_BUILDDIR)/apmi_cuda.o: $(CUDA_SOURCE_DIR)/apmi_cuda.cu $(CUDA_HEADERS) Makefile
 	@mkdir -p $(dir $@)
@@ -96,7 +97,7 @@ endif
 $(TARGET): $(OBJECTS)
 	@mkdir -p $(TARGETDIR)
 	@echo "Linking..."
-	@echo "		Linking $(TARGET)"; $(CC) $^ -o $(TARGET) $(LIB)
+	@echo "		Linking $(TARGET)"; $(CC) $(THREAD_FLAGS) $^ -o $(TARGET) $(LIB)
 
 $(NULL_TARGET): $(NULL_OBJECT) $(BUILDDIR)/apmi.o
 	@mkdir -p $(TARGETDIR)
@@ -105,7 +106,7 @@ $(NULL_TARGET): $(NULL_OBJECT) $(BUILDDIR)/apmi.o
 
 $(BUILDDIR)/%.o: $(SRCDIR)/%.$(SRCEXT)
 	@mkdir -p $(BUILDLIST) $(BUILDDIR)
-	@echo "Compiling $<..."; $(CC) $(CFLAGS) $(INC) -c -o $@ $<
+	@echo "Compiling $<..."; $(CC) $(CFLAGS) $(THREAD_FLAGS) $(INC) -c -o $@ $<
 
 $(NULL_OBJECT): $(TOOLDIR)/apmi_null_generator.cpp $(SRCDIR)/apmi.h
 	@mkdir -p $(BUILDDIR)/tools

@@ -49,8 +49,10 @@ struct Parameter
    // 17-digit weights and an explicit row for every matched -s source.
    bool rawMi;
    bool cudaMi;
-   int cudaSeedCount;          // zero selects the ordinary single-seed invocation
-   int cudaConsensusBatchSize; // nonzero selects the in-memory CUDA collector
+   int cudaSeedCount;      // number of raw-file seeds in a CUDA batch
+   int consensusSeedCount; // nonzero selects the in-memory collector
+   int consensusBatchSize; // interval between collector checkpoint markers
+   int consensusWorkers;   // maximum number of CPU seed reconstructions in flight
    bool minRecurrenceSpecified; // distinguish explicit --min-recurrence from its default
    int minRecurrence;           // inclusive distinct-input support K; native default 20
    std::size_t consensusRuns;   // validated manifest input count B
@@ -76,7 +78,8 @@ struct Parameter
         samplingSize(0), thresholdSpecified(false), epsSpecified(false),
         dynamicDpi(false), dynamicDpiParametersSpecified(false), dpiHref(479),
         dpiSlope(0.05), dpiMax(0.30), dpiOffset(0.0), dpiActualH(0),
-        rawMi(false), cudaMi(false), cudaSeedCount(0), cudaConsensusBatchSize(0),
+        rawMi(false), cudaMi(false), cudaSeedCount(0), consensusSeedCount(0),
+        consensusBatchSize(0), consensusWorkers(0),
         minRecurrenceSpecified(false), minRecurrence(20),
         consensusRuns(0), consensusUnionEdges(0), consensusCandidateEdges(0),
         consensusInputs(""),
@@ -89,7 +92,7 @@ struct Parameter
 
    bool writesConsensus() const
    {
-      return !consensusInputs.empty() || cudaConsensusBatchSize != 0;
+      return !consensusInputs.empty() || consensusSeedCount != 0;
    }
 };
 

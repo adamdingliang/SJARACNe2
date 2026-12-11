@@ -39,7 +39,8 @@ def header(text, name):
 
 def normalized_parameters(path):
     return "\n".join(PATH_HEADER.sub(r"\1<localized-path>", line)
-                     for line in path.read_text(encoding="utf-8").splitlines())
+                     for line in path.read_text(encoding="utf-8").splitlines()
+                     if not line.startswith(">  Consensus input manifest "))
 
 
 def sha256(path):
@@ -137,30 +138,22 @@ class TestDefaultWorkflow(unittest.TestCase):
                     self.assertEqual(options["dpi_offset"], 0.025)
                     self.assertEqual(options["min_recurrence"], 20)
                     self.assertIsNone(options["p_value_consensus"])
-                    adjacencies = [Path(value) for value in outputs["SJARACNe.adjacencies"]]
+                    self.assertIs(manifest["in_memory_consensus"], True)
+                    self.assertEqual(manifest["consensus_workers"], 2)
+                    self.assertEqual(outputs["SJARACNe.adjacencies"], [])
+                    self.assertFalse(list(Path(manifest["engine_output_dir"]).rglob("TF_run_*.adj")))
                     records = [Path(value) for value in outputs["SJARACNe.run_provenance"]]
-                    self.assertEqual([path.name for path in adjacencies],
-                                     ["TF_run_%03d.adj" % seed for seed in range(1, 21)])
                     self.assertEqual(len(records), 20)
-                    for seed, (adjacency, record) in enumerate(zip(adjacencies, records), 1):
-                        text = adjacency.read_text(encoding="utf-8")
+                    for seed, record in enumerate(records, 1):
                         provenance = json.loads(record.read_text(encoding="utf-8"))
                         argv = provenance["argv"]
                         self.assertEqual(provenance["seed"], seed)
-                        self.assertEqual(provenance["adjacency_sha256"], sha256(adjacency))
-                        self.assertEqual(argv[argv.index("-S") + 1], str(seed))
+                        self.assertNotIn("adjacency_sha256", provenance)
+                        self.assertGreaterEqual(provenance["collected_edges"], 0)
                         self.assertEqual(argv[argv.index("-M") + 1], "pchip")
                         self.assertEqual(argv[argv.index("-u") + 1], "80%")
-                        self.assertIn("--raw-mi", argv)
-                        self.assertNotIn("--dynamic-dpi", argv)
-                        self.assertNotIn("-e", argv)
+                        self.assertNotIn("--raw-mi", argv)
                         self.assertNotIn("-r", argv)
-                        self.assertEqual(header(text, "MI threshold method"), "experimental PCHIP empirical cutoff")
-                        self.assertEqual(float(header(text, "MI P-value")), probability)
-                        self.assertEqual(header(text, "AP-MI actual m"), "80")
-                        self.assertEqual(header(text, "DPI mode"), "disabled-raw-mi")
-                        self.assertEqual(header(text, "Raw MI source rows H"), "3")
-                        self.assertEqual(header(text, "MI output precision"), "17")
                     metadata = (output / "bootstrap_info_.txt").read_text(encoding="utf-8")
                     self.assertIn("Consensus selection: minimum recurrence before DPI\n", metadata)
                     parameters_text = (output / "parameter_info_.txt").read_text(encoding="utf-8")
@@ -215,23 +208,26 @@ class TestDefaultWorkflow(unittest.TestCase):
             self.assertIn("mu:", metadata)
             self.assertIn("sigma:", metadata)
 
-    def test_optional_raw_hash_verification_preserves_real_workflow_outputs(self):
+    def test_raw_graph_opt_in_matches_default_in_memory_consensus(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             fixture = root / "inputs"
             fixture.mkdir()
             expression, hubs = write_multihub_dpi_inputs(fixture)
             baseline_options = baseline_files = baseline_parameters = None
+            modes = (("default", ()), ("raw", ("--write-raw-graphs",)),
+                     ("verified", ("--verify-raw-hashes",)))
             for engine in ("sprocket", "cwl"):
-                for verify in (False, True):
-                    with self.subTest(engine=engine, verify_raw_hashes=verify):
-                        options = ["--network-type", "TF", "-k", "2"]
-                        if verify:
-                            options.append("--verify-raw-hashes")
+                for mode, flags in modes:
+                    with self.subTest(engine=engine, mode=mode):
+                        verify = mode == "verified"
+                        collect = mode == "default"
+                        options = ["--network-type", "TF", "-k", "2", *flags]
                         output, manifest, outputs = self.successful_run(
-                            root / (engine + ("_verified" if verify else "_default")),
+                            root / (engine + "_" + mode),
                             expression, hubs, *options, engine=engine, bootstrap_num=3)
                         self.assertIs(manifest["verify_raw_hashes"], verify)
+                        self.assertIs(manifest["in_memory_consensus"], collect)
                         self.assertNotIn("verify_raw_hashes", manifest["scientific_options"])
                         if engine == "sprocket":
                             receipt_path = Path(outputs["SJARACNe.consensus_provenance"])
@@ -247,11 +243,14 @@ class TestDefaultWorkflow(unittest.TestCase):
                         receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
                         self.assertEqual(receipt["raw_hash_verification"], {
                             "requested": verify, "performed": verify,
-                            "method": "sha256" if verify else "not-reverified"})
-                        self.assertEqual(len(receipt["adjacencies"]), 3)
-                        self.assertEqual([item["seed"] for item in receipt["adjacencies"]], [1, 2, 3])
-                        for item in receipt["adjacencies"]:
-                            self.assertIs(item["content_verified"], verify)
+                            "method": "not-applicable" if collect else ("sha256" if verify else "not-reverified")})
+                        if collect:
+                            self.assertEqual(receipt["adjacencies"], [])
+                            self.assertEqual([item["seed"] for item in receipt["collected_resamples"]], [1, 2, 3])
+                        else:
+                            self.assertEqual([item["seed"] for item in receipt["adjacencies"]], [1, 2, 3])
+                            for item in receipt["adjacencies"]:
+                                self.assertIs(item["content_verified"], verify)
                         self.assertEqual(receipt["parameters"], manifest["scientific_options"])
                         files = tuple((output / name).read_bytes() for name in FINAL_FILES[:3])
                         parameters = normalized_parameters(output / "parameter_info_.txt")
@@ -279,7 +278,9 @@ class TestDefaultWorkflow(unittest.TestCase):
                     self.assertEqual(manifest["scientific_options"], other["scientific_options"])
                     engine_outputs = json.loads((cwl / "engine.stdout.log").read_text(encoding="utf-8"))
                     engine_root = Path(other["engine_output_dir"]).resolve()
-                    for key in ("adjacencies", "run_provenance", "native_stdout", "native_stderr"):
+                    self.assertEqual(outputs["SJARACNe.adjacencies"], [])
+                    self.assertEqual(engine_outputs["adjacencies"], [])
+                    for key in ("run_provenance", "native_stdout", "native_stderr"):
                         self.assertEqual(len(engine_outputs[key]), 3)
                         for artifact in engine_outputs[key]:
                             location = artifact.get("path") or artifact["location"]

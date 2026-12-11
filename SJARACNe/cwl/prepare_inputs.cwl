@@ -15,7 +15,21 @@ requirements:
     listing:
       - entryname: request.json
         entry: |
-          ${ return JSON.stringify({exp_file: inputs.exp_file.path, probe_file: inputs.probe_file.path, aracne_config_dir: inputs.aracne_config_dir.path, parameters: inputs.scientific_options, bootstrap_num: inputs.bootstrap_num, mi_backend: inputs.mi_backend}); }
+          ${
+            var request = {
+              exp_file: inputs.exp_file.path,
+              probe_file: inputs.probe_file.path,
+              aracne_config_dir: inputs.aracne_config_dir.path,
+              parameters: inputs.scientific_options,
+              bootstrap_num: inputs.bootstrap_num,
+              mi_backend: inputs.mi_backend,
+              in_memory_consensus: inputs.in_memory_consensus
+            };
+            if (inputs.in_memory_consensus) {
+              request.consensus_workers = inputs.consensus_workers;
+            }
+            return JSON.stringify(request);
+          }
 # Adapter subcommands are stable interfaces shared with WDL.
 arguments: [prepare, request.json]
 
@@ -28,6 +42,12 @@ inputs:
   mi_backend:
     type: string
     default: cpu
+  in_memory_consensus:
+    type: boolean
+    default: false
+  consensus_workers:
+    type: int
+    default: 1
 outputs:
   expression:
     type: File

@@ -209,9 +209,10 @@ sjaracne local --network-type TF -pb 0.002 --fixed-dpi \
 | `--dpi-href`, `--dpi-slope`, `--dpi-max` | Adjust the dynamic tolerance schedule; incompatible with fixed DPI. Href remains 479 by default. |
 | `--consensus-order consensus-first` or `dpi-first` | Select operation order. Current defaults to consensus-first; legacy requires DPI-first. |
 | `--no-network-qc` | Skip the final network QC report and metric tables. |
-| `--verify-raw-hashes` | Recompute every resample graph's SHA-256 before consensus and compare it with its producer receipt; default **off**. This is an operational check, not a scientific parameter. |
+| `--write-raw-graphs` | Retain per-seed graphs in workflow scratch. The current workflow otherwise accumulates scores in memory on the CPU. |
+| `--verify-raw-hashes` | Write raw graphs and verify their SHA-256 against producer receipts before consensus. |
 | `--jobs 8`, `--memory "32 GiB"` | Change the local Sprocket task and memory budgets; `--serial` uses one task slot. |
-| `-tmp PATH` | Choose a scratch parent; only a fresh child is used, without deleting existing contents. |
+| `-tmp PATH` | Choose a [scratch parent](SJARACNe/wdl/README.md#sprocket-scratch) while publishing final outputs to `-o`. |
 
 Run `sjaracne local --help` for all options. The [workflow guide](SJARACNe/wdl/README.md)
 covers tolerance formulas, verification options and task resources.
@@ -227,9 +228,10 @@ SJARACNe/bin/sjaracne-cuda.exe --cuda-check
 ```
 
 Add `--mi-backend cuda` to `sjaracne local` and omit `--jobs` for a single
-GPU. Add `--cuda-in-memory-consensus` with Sprocket to avoid writing per-seed
-graphs while retaining seed provenance. The build defaults to
-`CUDA_ARCH=86` for the RTX 3060. See the [CUDA workflow guide](SJARACNe/wdl/README.md#cuda-inference)
+GPU. CPU and CUDA accumulate scores on the CPU by default. To retain the
+per-seed files, add `--write-raw-graphs -tmp "$HOME/sjaracne-scratch"`.
+The build defaults to `CUDA_ARCH=86` for the RTX 3060. See the
+[CUDA workflow guide](SJARACNe/wdl/README.md#cuda-inference)
 for other GPUs, batch settings, and benchmarks.
 
 ### Backward compatibility

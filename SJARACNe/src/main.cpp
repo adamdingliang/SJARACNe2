@@ -10,15 +10,18 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <deque>
 #include <fstream>
+#include <future>
 #include <iomanip>
+#include <mutex>
 #include <sstream>
+#include <sys/stat.h>
 #include "apmi.h"
 #include "apmi_null_model.h"
 #include "consensus.h"
 #include "matrix.h"
 #ifdef SJARACNE_ENABLE_CUDA
-#include <filesystem>
 #include "cuda/apmi_cuda.h"
 #endif
 
@@ -39,6 +42,9 @@ const char *option[] =
 "--dpi-offset <e>   Dynamic DPI baseline offset, finite in [0,1); default: 0",
 "--raw-mi          Emit above-cutoff MI before DPI, 17 digits and all -s rows",
 "--consensus-inputs <file> Ordered raw-MI input paths, one per manifest line",
+"--consensus-seed-count <B> Accumulate B resampled MI graphs in memory from seed 1",
+"--consensus-batch-size <N> Log completed batch boundaries every N seeds; default: 10",
+"--consensus-workers <W> Parallel CPU resamples for in-memory consensus; default: 1",
 "--min-recurrence <K> Inclusive support required by native consensus; default: 20",
 "-f <mean> <cv>     Gene filter by the mean and coefficient of variance (cv) of\n"
 "                   the expression values, default: mean=0, cv=0",
@@ -59,8 +65,8 @@ const char *option[] =
 "--cuda-check       Report the CUDA device for the optional build and exit",
 "--cuda-seed-count <count> Estimate consecutive CUDA raw-MI seeds starting at -S;\n"
 "                   write TF_run_<seed>.adj files in the working directory",
-"--cuda-consensus-batch-size <count> Collect seeds in memory and record each\n"
-"                   completed batch. Apply consensus and DPI once after the last seed.",
+"--cuda-consensus-batch-size <count> Compatibility option for in-memory CUDA\n"
+"                   consensus with '--cuda-seed-count'.",
 "-N <npar_limit>    Maximum allowed value of npar, default: 20",
 "-S <Seed>	    Initial seed for random number generator, default: 1",
 "-n <level>         Array measurement noise level, default: 0",
@@ -189,6 +195,7 @@ Parameter parseParameter(int argc, char *argv[])
 
    std::string temp;
    const char *seedArgument = NULL;
+   int legacyCudaConsensusBatchSize = 0;
 
    int nextArgument = 1;
    while (nextArgument < argc && argv[nextArgument][0] == '-' &&
@@ -258,7 +265,19 @@ Parameter parseParameter(int argc, char *argv[])
             else if (name == "cuda-consensus-batch-size")
             {
                const std::string value = inlineValue ? longArgument.substr(equal + 1) : takeValue();
-               p.cudaConsensusBatchSize = parsePositiveInteger("--cuda-consensus-batch-size", value);
+               legacyCudaConsensusBatchSize = parsePositiveInteger("--cuda-consensus-batch-size", value);
+            }
+            else if (name == "consensus-seed-count" || name == "consensus-batch-size" ||
+                     name == "consensus-workers")
+            {
+               const std::string value = inlineValue ? longArgument.substr(equal + 1) : takeValue();
+               const int number = parsePositiveInteger(("--" + name).c_str(), value);
+               if (name == "consensus-seed-count")
+                  p.consensusSeedCount = number;
+               else if (name == "consensus-batch-size")
+                  p.consensusBatchSize = number;
+               else
+                  p.consensusWorkers = number;
             }
             else if (name == "consensus-inputs")
             {
@@ -349,7 +368,9 @@ Parameter parseParameter(int argc, char *argv[])
       const std::string name = remaining.substr(0, remaining.find('='));
       if (name == "--mi-backend")
          throw std::string("Option '--mi-backend' cannot follow positional arguments or '--'.");
-      if (name == "--cuda-seed-count" || name == "--cuda-consensus-batch-size")
+      if (name == "--cuda-seed-count" || name == "--cuda-consensus-batch-size" ||
+          name == "--consensus-seed-count" || name == "--consensus-batch-size" ||
+          name == "--consensus-workers")
          throw std::string("Option '") + name + "' cannot follow positional arguments or '--'.";
       if (name == "--dynamic-dpi" || name == "--dpi-href" ||
           name == "--dpi-slope" || name == "--dpi-max" || name == "--dpi-offset" ||
@@ -358,13 +379,24 @@ Parameter parseParameter(int argc, char *argv[])
                "' was not parsed; these options cannot follow positional arguments or '--'.";
    }
 
+   if (legacyCudaConsensusBatchSize != 0)
+   {
+      if (!p.cudaMi || p.cudaSeedCount == 0 || p.consensusSeedCount != 0 || p.consensusBatchSize != 0)
+         throw std::string("Option '--cuda-consensus-batch-size' requires '--mi-backend cuda' and "
+                           "'--cuda-seed-count'; omit '--consensus-seed-count' and '--consensus-batch-size'.");
+      p.consensusSeedCount = p.cudaSeedCount;
+      p.consensusBatchSize = legacyCudaConsensusBatchSize;
+      p.cudaSeedCount = 0;
+   }
+
    if (seedArgument != NULL)
-      p.seed = p.cudaSeedCount == 0 ? std::atoi(seedArgument) : parsePositiveInteger("-S", seedArgument);
+      p.seed = p.cudaSeedCount == 0 && p.consensusSeedCount == 0
+         ? std::atoi(seedArgument) : parsePositiveInteger("-S", seedArgument);
    checkParameter(p);
 
    if (p.cudaSeedCount != 0)
    {
-      if (!p.cudaMi || (!p.rawMi && p.cudaConsensusBatchSize == 0))
+      if (!p.cudaMi || !p.rawMi)
          throw std::string("Option '--cuda-seed-count' requires '--mi-backend cuda' and '--raw-mi'.");
       if (p.cudaSeedCount - 1 > INT_MAX - p.seed)
          throw std::string("The CUDA batch extends beyond the maximum seed 2147483647.");
@@ -406,7 +438,7 @@ void findLegacyThreshold(int n, Parameter& p)
 
 //------------------------------------------------------------------------------------
 
-void findEstimatorMatchedThreshold(int n, Parameter& p)
+void findEstimatorMatchedThreshold(int n, Parameter& p, std::ostream& log)
 {
    if (std::string(adaptivePartitionKernelSchema()) != "sjaracne-apmi-v1")
       throw std::string("Bundled PCHIP data do not match the active AP-MI kernel schema.");
@@ -416,21 +448,21 @@ void findEstimatorMatchedThreshold(int n, Parameter& p)
    p.pchipDataSha256 = Apmi::pchipDataSha256();
    p.pchipSummarySha256 = Apmi::pchipSummarySha256();
    p.pchipActualM = n;
-   std::cout << "[THRESHOLD] WARNING: PCHIP is experimental; uniform +/-10% "
-                "null-rate accuracy and biological FDR are not established." << std::endl;
+   log << "[THRESHOLD] WARNING: PCHIP is experimental; uniform +/-10% "
+          "null-rate accuracy and biological FDR are not established." << std::endl;
    if (n % 50 != 0)
-      std::cout << "[THRESHOLD] WARNING: m=" << n
-                << " is off the tested 50-step grid; this is unvalidated interpolation."
-                << std::endl;
+      log << "[THRESHOLD] WARNING: m=" << n
+          << " is off the tested 50-step grid; this is unvalidated interpolation."
+          << std::endl;
    if (p.pvalue < 0.0005)
-      std::cout << "[THRESHOLD] WARNING: p is outside the principal assessment range "
-                   "[0.0005,0.05]; this boundary is not a demonstrated failure threshold."
-                << std::endl;
+      log << "[THRESHOLD] WARNING: p is outside the principal assessment range "
+             "[0.0005,0.05]; this boundary is not a demonstrated failure threshold."
+          << std::endl;
    if (p.pvalue <= 1e-5)
-      std::cout << "[THRESHOLD] WARNING: extreme-tail Monte Carlo precision is limited; "
-                   "10M validation draws expect only 100, 10 and 1 exceedances at "
-                   "p=1e-5,1e-6,1e-7. Interpolation does not guarantee 10% accuracy."
-                << std::endl;
+      log << "[THRESHOLD] WARNING: extreme-tail Monte Carlo precision is limited; "
+             "10M validation draws expect only 100, 10 and 1 exceedances at "
+             "p=1e-5,1e-6,1e-7. Interpolation does not guarantee 10% accuracy."
+          << std::endl;
 }
 
 //------------------------------------------------------------------------------------
@@ -445,15 +477,21 @@ void readExpressionData(const Parameter& p, Microarray_Set& data)
                 << std::endl << std::endl;
 }
 
-#ifdef SJARACNE_ENABLE_CUDA
-void requireNewCudaBatchOutput(const std::string& path)
+void requireNewBatchOutput(const std::string& path, bool cuda)
 {
-   if (std::filesystem::exists(std::filesystem::symlink_status(path)))
-      throw std::string("Refusing to replace existing CUDA batch output: ") + path;
-}
+   struct stat status;
+#ifdef _WIN32
+   const int result = stat(path.c_str(), &status);
+#else
+   const int result = lstat(path.c_str(), &status);
 #endif
+   if (result == 0)
+      throw std::string(cuda ? "Refusing to replace existing CUDA batch output: "
+                             : "Refusing to replace existing in-memory consensus output: ") + path;
+}
 
-std::vector<int> resolveNetworkSources(const Parameter& p, const Microarray_Set& data)
+std::vector<int> resolveNetworkSources(const Parameter& p, const Microarray_Set& data,
+                                       std::ostream& log = std::cout)
 {
    std::vector<int> ids;
 
@@ -479,8 +517,8 @@ std::vector<int> resolveNetworkSources(const Parameter& p, const Microarray_Set&
       int gid = data.getProbeId(p.subnet[i]);
       if (gid == -1)
       {
-         std::cout << "Cannot find probe: " << p.subnet[i] << " in \""
-                   << p.subnetfile << "\" ... ignored." << std::endl;
+         log << "Cannot find probe: " << p.subnet[i] << " in \""
+             << p.subnetfile << "\" ... ignored." << std::endl;
          numMissingSubnets++;
       }
       else
@@ -489,9 +527,9 @@ std::vector<int> resolveNetworkSources(const Parameter& p, const Microarray_Set&
 
    if (p.subnetfile != "")
    {
-      std::cout << "[SUBNETWORK] Requested: " << numSubnets
-                << ", matched: " << ids.size()
-                << ", missing: " << numMissingSubnets << std::endl;
+      log << "[SUBNETWORK] Requested: " << numSubnets
+          << ", matched: " << ids.size()
+          << ", missing: " << numMissingSubnets << std::endl;
 
       if (ids.size() == 0)
       {
@@ -586,10 +624,8 @@ void finishNetwork(Parameter& p, const Microarray_Set& data, const std::vector<i
    // them immediately before either diagnostic or network output is written.
    if (p.rawMi || p.writesConsensus())
       validateNativeOutputPaths(p, consensusRawInputs);
-#ifdef SJARACNE_ENABLE_CUDA
-   if (p.cudaSeedCount != 0)
-      requireNewCudaBatchOutput(p.outfile);
-#endif
+   if (p.cudaSeedCount != 0 || p.consensusSeedCount != 0)
+      requireNewBatchOutput(p.outfile, p.cudaMi);
 
    if (!p.dpiWitnessFile.empty())
    {
@@ -614,7 +650,8 @@ void finishNetwork(Parameter& p, const Microarray_Set& data, const std::vector<i
 
 void reconstructSeed(Parameter& p, Microarray_Set& data,
                      std::unique_ptr<apmi_cuda::CudaResampleScorer> *cudaCache = NULL,
-                     ConsensusAccumulator *collector = NULL)
+                     Matrix *unpruned = NULL, std::ostream& log = std::cout,
+                     std::mutex *randomMutex = NULL)
 {
    std::vector<int> lower, upper, selected, *arrays = NULL;
 
@@ -643,18 +680,18 @@ void reconstructSeed(Parameter& p, Microarray_Set& data,
       arrays = &selected;
       nsample = selected.size();
 
-      std::cout << "[SAMPLING] Fixed-size sampling without replacement: selected "
-                << nsample << " of " << p.samplingPopulation
-                << " eligible observations (request: " << p.subsampleSpec
-                << ")." << std::endl;
+      log << "[SAMPLING] Fixed-size sampling without replacement: selected "
+          << nsample << " of " << p.samplingPopulation
+          << " eligible observations (request: " << p.subsampleSpec
+          << ")." << std::endl;
 
       if (equalIgnoreCase(p.verbose, "on"))
       {
-         std::cout << "[SAMPLING] Selected original observation indices (0-based):";
+         log << "[SAMPLING] Selected original observation indices (0-based):";
          for (std::vector<int>::const_iterator id = selected.begin();
               id != selected.end(); ++id)
-            std::cout << " " << *id;
-         std::cout << std::endl;
+            log << " " << *id;
+         log << std::endl;
       }
    }
 
@@ -671,9 +708,9 @@ void reconstructSeed(Parameter& p, Microarray_Set& data,
       throw s.str();
    }
 
-   std::cout << "Marker No: " << data.markerset.size()
-             << " (" << data.Get_Num_Active_Markers() << " active)"
-             << ", Array No: " << nsample << std::endl;
+   log << "Marker No: " << data.markerset.size()
+       << " (" << data.Get_Num_Active_Markers() << " active)"
+       << ", Array No: " << nsample << std::endl;
 
    // Consensus replay is validated to use neutral p=1/t=0 settings and no
    // null model. It therefore reuses saved MI weights without calibrating a
@@ -683,36 +720,33 @@ void reconstructSeed(Parameter& p, Microarray_Set& data,
    {
       p.thresholdMethod = "explicit -t";
       if (!p.nullModelFile.empty())
-         std::cout << "[THRESHOLD] '-M' is ignored because an explicit '-t' "
-                      "threshold was supplied."
-                   << std::endl;
+         log << "[THRESHOLD] '-M' is ignored because an explicit '-t' "
+                "threshold was supplied." << std::endl;
    }
    else if (p.pvalue != 1.0)
    {
       if (!p.nullModelFile.empty())
-         findEstimatorMatchedThreshold(nsample, p);
+         findEstimatorMatchedThreshold(nsample, p, log);
       else
       {
-         std::cout << "[THRESHOLD] WARNING: no estimator-matched model was "
-                      "supplied with '-M'; using the legacy affine threshold "
-                      "calibration for backward compatibility."
-                   << std::endl;
+         log << "[THRESHOLD] WARNING: no estimator-matched model was "
+                "supplied with '-M'; using the legacy affine threshold "
+                "calibration for backward compatibility." << std::endl;
          findLegacyThreshold(nsample, p);
          p.thresholdMethod = "legacy affine calibration";
       }
 
-      std::cout << "MI threshold determined for p=" << p.pvalue << ": " << p.threshold
-                << std::endl;
+      log << "MI threshold determined for p=" << p.pvalue << ": " << p.threshold
+          << std::endl;
       if (!p.pchipPrimarySha256.empty())
-         std::cout << "[THRESHOLD] PCHIP cutoff binary64=" << std::setprecision(17)
-                   << p.threshold << std::setprecision(6) << std::endl;
+         log << "[THRESHOLD] PCHIP cutoff binary64=" << std::setprecision(17)
+             << p.threshold << std::setprecision(6) << std::endl;
    }
    else if (!p.nullModelFile.empty())
-      std::cout << "[THRESHOLD] '-M' was supplied but p=1 preserves all MI values; "
-                   "the model is not loaded."
-                << std::endl;
+      log << "[THRESHOLD] '-M' was supplied but p=1 preserves all MI values; "
+             "the model is not loaded." << std::endl;
 
-   const std::vector<int> ids = resolveNetworkSources(p, data);
+   const std::vector<int> ids = resolveNetworkSources(p, data, log);
 
    if (p.correction != 0.0)
       data.computeMarkerVariance(arrays);
@@ -720,9 +754,10 @@ void reconstructSeed(Parameter& p, Microarray_Set& data,
    // Adaptive-partitioning MI does not consume Marker::bandwidth.  Avoid the
    // unnecessary variance pass and per-marker sort performed by that calculation.
 
-   Transfac transfac = collector == NULL ? resolveNetworkTFs(p, data) : Transfac();
+   Transfac transfac = unpruned == NULL ? resolveNetworkTFs(p, data) : Transfac();
 
-   Matrix matrix;
+   Matrix ordinaryMatrix;
+   Matrix& matrix = unpruned == NULL ? ordinaryMatrix : *unpruned;
    // Keep the resolved raw paths for output-alias checks after aggregation.
    std::vector<std::string> consensusRawInputs;
 
@@ -771,33 +806,37 @@ void reconstructSeed(Parameter& p, Microarray_Set& data,
    {
       std::vector<int> bs;
 
-      if (p.sample > 0)
       {
-         p.samplingPopulation = nsample;
-         p.samplingSize = nsample;
-         p.samplingMethod = "legacy bootstrap with replacement";
-         std::cout << "[SAMPLING] WARNING: '-r' uses the deprecated legacy "
-                      "full-size bootstrap with replacement. Use '-u' for "
-                      "fixed-size sampling without replacement."
-                   << std::endl;
-         data.bootStrap(bs, arrays);
-         arrays = &bs;
+         // Keep legacy rand() sampling and tie-breaking draws together for
+         // each parallel seed. Rank construction and MI need no shared RNG.
+         std::unique_lock<std::mutex> lock;
+         if (randomMutex != NULL)
+         {
+            lock = std::unique_lock<std::mutex>(*randomMutex);
+            std::srand(p.seed);
+         }
+
+         if (p.sample > 0)
+         {
+            p.samplingPopulation = nsample;
+            p.samplingSize = nsample;
+            p.samplingMethod = "legacy bootstrap with replacement";
+            log << "[SAMPLING] WARNING: '-r' uses the deprecated legacy "
+                   "full-size bootstrap with replacement. Use '-u' for "
+                   "fixed-size sampling without replacement." << std::endl;
+            data.bootStrap(bs, arrays);
+            arrays = &bs;
+         }
+
+         data.addNoise();
       }
 
-      data.addNoise();
-
       data.createEdgeMatrix(nsample, matrix, p.threshold, controlId, p.correction,
-                            p.nparLimit, ids, arrays, p.cudaMi, cudaCache);
+                            p.nparLimit, ids, arrays, p.cudaMi, cudaCache, log);
    }
 
-   if (collector != NULL)
-   {
-      const std::uint64_t edges = collector->addSeed(matrix, p.seed);
-      std::cout << "[COLLECTOR] seed=" << p.seed << " edges=" << edges << std::endl;
-      return;
-   }
-
-   finishNetwork(p, data, ids, transfac, matrix, consensusRawInputs);
+   if (unpruned == NULL)
+      finishNetwork(p, data, ids, transfac, matrix, consensusRawInputs);
 }
 
 //------------------------------------------------------------------------------------
@@ -812,90 +851,171 @@ std::string cudaBatchOutputName(int seed)
 
 void runCudaSeedBatch(const Parameter& batch, const std::string& device)
 {
-   const bool collect = batch.cudaConsensusBatchSize != 0;
-   Parameter final = batch;
-   if (collect)
+   if (!batch.outfile.empty() && batch.outfile != cudaBatchOutputName(batch.seed))
+      throw std::string("CUDA batch '-o' must match the first output filename: ") +
+            cudaBatchOutputName(batch.seed);
+
+   Parameter output = batch;
+   for (int offset = 0; offset < batch.cudaSeedCount; ++offset)
    {
-      if (final.outfile.empty())
-         final.outfile = "consensus.adj";
-      requireNewCudaBatchOutput(final.outfile);
-      validateNativeOutputPaths(final, {});
-   }
-   else
-   {
-      if (!batch.outfile.empty() && batch.outfile != cudaBatchOutputName(batch.seed))
-         throw std::string("CUDA batch '-o' must match the first output filename: ") +
-               cudaBatchOutputName(batch.seed);
-      Parameter output = batch;
-      for (int offset = 0; offset < batch.cudaSeedCount; ++offset)
-      {
-         output.outfile = cudaBatchOutputName(batch.seed + offset);
-         requireNewCudaBatchOutput(output.outfile);
-         validateNativeOutputPaths(output, {});
-      }
+      output.outfile = cudaBatchOutputName(batch.seed + offset);
+      requireNewBatchOutput(output.outfile, true);
+      validateNativeOutputPaths(output, {});
    }
 
    Microarray_Set pristine;
    readExpressionData(batch, pristine);
-   std::vector<int> sources;
-   std::unique_ptr<ConsensusAccumulator> collector;
-   if (collect)
+   Microarray_Set data;
+   std::unique_ptr<apmi_cuda::CudaResampleScorer> cuda;
+   for (int offset = 0; offset < batch.cudaSeedCount; ++offset)
    {
-      sources = resolveNetworkSources(batch, pristine);
-      collector = std::make_unique<ConsensusAccumulator>(pristine.markerset.size(), sources);
-      std::cout << "[COLLECTOR] accumulator_bytes=" << collector->bytes() << std::endl;
-   }
+      Parameter p = batch;
+      p.seed += offset;
+      p.outfile = cudaBatchOutputName(p.seed);
+      std::cout << "[BATCH] seed=" << p.seed << std::endl;
+      std::cout << "[MI] CUDA device: " << device << std::endl;
 
-   {
-      Microarray_Set data;
-      std::unique_ptr<apmi_cuda::CudaResampleScorer> cuda;
-      for (int offset = 0; offset < batch.cudaSeedCount; ++offset)
-      {
-         Parameter p = batch;
-         p.seed += offset;
-         if (!collect)
-            p.outfile = cudaBatchOutputName(p.seed);
-         std::cout << "[BATCH] seed=" << p.seed << std::endl;
-         std::cout << "[MI] CUDA device: " << device << std::endl;
-
-         // Restore the exact starting values and RNG for each seed.
-         data = pristine;
-         std::srand(p.seed);
-         reconstructSeed(p, data, &cuda, collector.get());
-         if (collect && (p.seed % batch.cudaConsensusBatchSize == 0 || p.seed == batch.cudaSeedCount))
-            std::cout << "[COLLECTOR] checkpoint=" << p.seed << std::endl;
-      }
-   }
-
-   if (collect)
-   {
-      // Describe the pooled result with neutral MI settings, as in file replay.
-      final.pvalue = 1.0;
-      final.threshold = 0.0;
-      final.nullModelFile.clear();
-      Matrix matrix;
-      collector->finish(pristine, matrix, final);
-      Transfac transfac = resolveNetworkTFs(final, pristine);
-      finishNetwork(final, pristine, sources, transfac, matrix, {});
+      // Restore the exact starting values and RNG for each seed.
+      data = pristine;
+      std::srand(p.seed);
+      reconstructSeed(p, data, &cuda);
    }
 }
 #endif
 
+void foldConsensusSeed(ConsensusAccumulator& collector, const Parameter& batch,
+                       const Matrix& matrix, int seed)
+{
+   const std::uint64_t edges = collector.addSeed(matrix, seed);
+   std::cout << "[COLLECTOR] seed=" << seed << " edges=" << edges << std::endl;
+   if (seed % batch.consensusBatchSize == 0 || seed == batch.consensusSeedCount)
+      std::cout << "[COLLECTOR] checkpoint=" << seed << std::endl;
+}
+
+void runSerialConsensusSeeds(const Parameter& batch, const Microarray_Set& pristine,
+                             const std::string& device, ConsensusAccumulator& collector)
+{
+   Microarray_Set data;
+   std::unique_ptr<apmi_cuda::CudaResampleScorer> *cache = NULL;
+#ifdef SJARACNE_ENABLE_CUDA
+   std::unique_ptr<apmi_cuda::CudaResampleScorer> cuda;
+   if (batch.cudaMi)
+      cache = &cuda;
+#endif
+   for (int offset = 0; offset < batch.consensusSeedCount; ++offset)
+   {
+      Parameter p = batch;
+      p.seed = offset + 1;
+      std::cout << "[BATCH] seed=" << p.seed << std::endl;
+      if (p.cudaMi)
+         std::cout << "[MI] CUDA device: " << device << std::endl;
+      data = pristine;
+      std::srand(p.seed);
+      Matrix matrix;
+      reconstructSeed(p, data, cache, &matrix);
+      foldConsensusSeed(collector, batch, matrix, p.seed);
+   }
+}
+
+struct ReconstructedSeed
+{
+   Matrix matrix;
+   std::string log;
+};
+
+void runParallelConsensusSeeds(const Parameter& batch, const Microarray_Set& pristine,
+                               ConsensusAccumulator& collector)
+{
+   std::mutex randomMutex;
+   std::deque<std::future<ReconstructedSeed>> pending;
+   int launched = 0;
+   for (int offset = 0; offset < batch.consensusSeedCount; ++offset)
+   {
+      // Bound the number of rank caches and completed matrices in memory.
+      // The front future always belongs to the next seed in fold order.
+      while (launched < batch.consensusSeedCount &&
+             pending.size() < static_cast<std::size_t>(batch.consensusWorkers))
+      {
+         const int seed = ++launched;
+         pending.emplace_back(std::async(std::launch::async, [&batch, &pristine, &randomMutex, seed]()
+         {
+            Parameter p = batch;
+            p.seed = seed;
+            Microarray_Set data = pristine;
+            ReconstructedSeed result;
+            std::ostringstream log;
+            reconstructSeed(p, data, NULL, &result.matrix, log, &randomMutex);
+            result.log = log.str();
+            return result;
+         }));
+      }
+
+      const int seed = offset + 1;
+      try
+      {
+         ReconstructedSeed result = pending.front().get();
+         pending.pop_front();
+         std::cout << "[BATCH] seed=" << seed << '\n' << result.log;
+         foldConsensusSeed(collector, batch, result.matrix, seed);
+      }
+      catch (...)
+      {
+         std::cerr << "In-memory consensus failed at seed " << seed << '.' << std::endl;
+         throw;
+      }
+   }
+}
+
+void runInMemoryConsensus(const Parameter& batch, const std::string& device)
+{
+   Parameter final = batch;
+   if (final.outfile.empty())
+      final.outfile = "consensus.adj";
+   requireNewBatchOutput(final.outfile, batch.cudaMi);
+   validateNativeOutputPaths(final, {});
+
+   Microarray_Set pristine;
+   readExpressionData(batch, pristine);
+   const std::vector<int> sources = resolveNetworkSources(batch, pristine);
+   ConsensusAccumulator collector(pristine.markerset.size(), sources);
+   std::cout << "[COLLECTOR] accumulator_bytes=" << collector.bytes() << std::endl;
+   if (batch.consensusWorkers > 1 && batch.consensusSeedCount > 1)
+      runParallelConsensusSeeds(batch, pristine, collector);
+   else
+      runSerialConsensusSeeds(batch, pristine, device, collector);
+
+   // Describe the pooled result with neutral MI settings, as in file replay.
+   final.pvalue = 1.0;
+   final.threshold = 0.0;
+   final.nullModelFile.clear();
+   Matrix matrix;
+   collector.finish(pristine, matrix, final);
+   Transfac transfac = resolveNetworkTFs(final, pristine);
+   finishNetwork(final, pristine, sources, transfac, matrix, {});
+}
+
 void runStandard(int argc, char *argv[])
 {
    Parameter p = parseParameter(argc, argv);
+   std::string device;
 #ifdef SJARACNE_ENABLE_CUDA
    if (p.cudaMi)
    {
-      const std::string device = apmi_cuda::cudaDeviceDescription();
+      device = apmi_cuda::cudaDeviceDescription();
       if (p.cudaSeedCount != 0)
       {
          runCudaSeedBatch(p, device);
          return;
       }
-      std::cout << "[MI] CUDA device: " << device << std::endl;
    }
 #endif
+   if (p.consensusSeedCount != 0)
+   {
+      runInMemoryConsensus(p, device);
+      return;
+   }
+   if (p.cudaMi)
+      std::cout << "[MI] CUDA device: " << device << std::endl;
    std::srand(p.seed);
    // Reject existing-file aliases for explicit outputs before processing.
    // The consensus builder adds manifest raw inputs to this check; the final
