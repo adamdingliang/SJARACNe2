@@ -5,9 +5,10 @@ four, eight, 16, or 32 lanes per pair. Each worker owns one scratch slot and reu
 its grid-stride assignments. In the cooperative mappings, lanes count quadrants
 and pack observations, while the team leader evaluates splits and accumulates MI in CPU
 order. The runner uploads a resample's CPU rank cache once and streams bounded
-tiles of pair IDs and results. It links the production CPU estimator from
-`SJARACNe/src/apmi.cpp` for comparison. The native AP-MI capture and trace hooks
-compile only into the experiment's separate binaries.
+tiles of pair IDs and results. The benchmark compiles the same
+[CUDA source](../../SJARACNe/src/cuda) as the workflow and links the CPU
+estimator from `SJARACNe/src/apmi.cpp` for comparison. The standalone build
+enables the native AP-MI capture and CPU trace hooks for testing.
 
 ## Build and check
 

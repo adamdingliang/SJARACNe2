@@ -1,4 +1,6 @@
 NATIVE := ../../SJARACNe
+CUDA_SOURCE_DIR := $(NATIVE)/src/cuda
+CUDA_HEADERS := $(wildcard $(CUDA_SOURCE_DIR)/*.h $(CUDA_SOURCE_DIR)/*.cuh)
 BUILD ?= build
 NVCC ?= nvcc
 CUDA_ARCH ?= 86
@@ -14,23 +16,23 @@ all: $(BUILD)/apmi_cuda_bench $(BUILD)/apmi_cuda_selftest $(BUILD)/apmi_precisio
 $(BUILD):
 	mkdir -p $@
 
-$(BUILD)/apmi_cuda.o: apmi_cuda.cu apmi_cuda.h apmi_trace.h apmi_warp.cuh apmi_score.cuh Makefile | $(BUILD)
+$(BUILD)/apmi_cuda.o: $(CUDA_SOURCE_DIR)/apmi_cuda.cu $(CUDA_HEADERS) Makefile | $(BUILD)
 	$(NVCC) $(NVCCFLAGS) $(CUDA_CODE) -c $< -o $@
 
-$(BUILD)/benchmark.o: benchmark.cpp apmi_cuda.h capture.h $(NATIVE)/src/apmi.h Makefile | $(BUILD)
-	$(CXX) $(CXXFLAGS) -I$(NATIVE)/src -c $< -o $@
+$(BUILD)/benchmark.o: benchmark.cpp $(CUDA_SOURCE_DIR)/apmi_cuda.h capture.h $(NATIVE)/src/apmi.h Makefile | $(BUILD)
+	$(CXX) $(CXXFLAGS) -I$(NATIVE)/src -I$(CUDA_SOURCE_DIR) -c $< -o $@
 
-$(BUILD)/precision_compare.o: precision_compare.cpp apmi_cuda.h capture.h Makefile | $(BUILD)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
+$(BUILD)/precision_compare.o: precision_compare.cpp $(CUDA_SOURCE_DIR)/apmi_cuda.h capture.h Makefile | $(BUILD)
+	$(CXX) $(CXXFLAGS) -I$(CUDA_SOURCE_DIR) -c $< -o $@
 
-$(BUILD)/selftest.o: selftest.cpp apmi_cuda.h apmi_trace.h $(NATIVE)/src/apmi.h Makefile | $(BUILD)
-	$(CXX) $(CXXFLAGS) -I$(NATIVE)/src -c $< -o $@
+$(BUILD)/selftest.o: selftest.cpp $(CUDA_SOURCE_DIR)/apmi_cuda.h $(CUDA_SOURCE_DIR)/apmi_trace.h $(NATIVE)/src/apmi.h Makefile | $(BUILD)
+	$(CXX) $(CXXFLAGS) -I$(NATIVE)/src -I$(CUDA_SOURCE_DIR) -c $< -o $@
 
 $(BUILD)/apmi_reference.o: $(NATIVE)/src/apmi.cpp $(NATIVE)/src/apmi.h Makefile | $(BUILD)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD)/apmi_traced.o: $(NATIVE)/src/apmi.cpp $(NATIVE)/src/apmi.h apmi_trace.h Makefile | $(BUILD)
-	$(CXX) $(CXXFLAGS) -DSJARACNE_APMI_BENCH_TRACE -I. -c $< -o $@
+$(BUILD)/apmi_traced.o: $(NATIVE)/src/apmi.cpp $(NATIVE)/src/apmi.h $(CUDA_SOURCE_DIR)/apmi_trace.h Makefile | $(BUILD)
+	$(CXX) $(CXXFLAGS) -DSJARACNE_APMI_BENCH_TRACE -c $< -o $@
 
 $(BUILD)/apmi_cuda_bench: $(BUILD)/benchmark.o $(BUILD)/apmi_reference.o $(BUILD)/apmi_cuda.o
 	$(NVCC) $(CUDA_CODE) $^ -o $@

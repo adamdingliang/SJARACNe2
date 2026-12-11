@@ -41,7 +41,7 @@ NVCC ?= nvcc
 CUDA_ARCH ?= 86
 NVCCFLAGS ?= -O3 -std=c++17 --fmad=false
 CUDA_CODE := -gencode arch=compute_$(CUDA_ARCH),code=sm_$(CUDA_ARCH)
-CUDA_SOURCE_DIR := $(TOOLDIR)/apmi_cuda
+CUDA_SOURCE_DIR := $(SRCDIR)/cuda
 CUDA_BUILDDIR := $(BUILDDIR)/cuda/sm_$(CUDA_ARCH)
 CUDA_OBJECTS := $(patsubst $(SRCDIR)/%, $(CUDA_BUILDDIR)/%, $(SOURCES:.$(SRCEXT)=.o))
 CUDA_HEADERS := $(wildcard $(CUDA_SOURCE_DIR)/*.h $(CUDA_SOURCE_DIR)/*.cuh)

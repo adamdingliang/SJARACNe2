@@ -19,7 +19,7 @@
 #include "matrix.h"
 #ifdef SJARACNE_ENABLE_CUDA
 #include <filesystem>
-#include "../../tools/apmi_cuda/apmi_cuda.h"
+#include "cuda/apmi_cuda.h"
 #endif
 
 //------------------------------------------------------------------------------------

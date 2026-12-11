@@ -8,7 +8,7 @@
 #include "apmi.h"
 
 #ifdef SJARACNE_APMI_BENCH_TRACE
-#include "../../tools/apmi_cuda/apmi_trace.h"
+#include "cuda/apmi_trace.h"
 thread_local std::uint64_t apmi_cuda::cpu_trace = apmi_cuda::kTraceSeed;
 #endif
 

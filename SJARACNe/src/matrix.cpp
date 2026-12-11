@@ -44,7 +44,7 @@
 #endif
 #include "util.h"
 #ifdef SJARACNE_ENABLE_CUDA
-#include "../../tools/apmi_cuda/apmi_cuda.h"
+#include "cuda/apmi_cuda.h"
 #endif
 
 int maxNpar = 0; // maximum observed value of npar

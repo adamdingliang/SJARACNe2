@@ -9,8 +9,7 @@ include version.py
 include .python-version
 include uv.lock
 include SJARACNe/src/*
+recursive-include SJARACNe/src/cuda *.cu *.h *.cuh
 include SJARACNe/Makefile
 include tools/apmi_null_generator.cpp
 include tools/export_apmi_pchip.py
-include tools/apmi_cuda/apmi_cuda.cu tools/apmi_cuda/apmi_cuda.h
-include tools/apmi_cuda/apmi_score.cuh tools/apmi_cuda/apmi_trace.h tools/apmi_cuda/apmi_warp.cuh
