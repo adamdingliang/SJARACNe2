@@ -15,7 +15,7 @@ from gene expression data. It builds transcription factor (TF) and signaling
 [Inputs](#inputs) · [Configuration](#configuration) ·
 [Outputs](#outputs) · [Documentation](#documentation) · [Citation](#citation)
 
-> [SJARACNe2 v0.5.0](https://github.com/adamdingliang/SJARACNe2/releases/tag/v0.5.0) adds optional [CUDA inference](#optional-cuda-inference) on Linux and WSL.
+> [SJARACNe2 v0.5.0](https://github.com/adamdingliang/SJARACNe2/releases/tag/v0.5.0) supports [CUDA inference](#build-with-cuda) on Linux and WSL.
 
 ## Features
 
@@ -80,6 +80,25 @@ sjaracne local --help
 Install Sprocket separately and make it available on `PATH`. See the
 [environment guide](docs/uv.md) for other Python versions and pip installation,
 or [native installation](docs/native_build_installation.md) for build checks.
+
+### Build with CUDA
+
+On Linux or WSL with a supported NVIDIA GPU, build the CUDA executable after
+installing from source. Install the NVIDIA driver and add the CUDA Toolkit's
+`nvcc` to `PATH`.
+
+Look up your GPU's compute capability and remove the decimal point to get
+`CUDA_ARCH`. For example, compute capability `8.6` becomes `86`.
+[NVIDIA GPU compute capability table](https://developer.nvidia.com/cuda/gpus)
+
+```bash
+CUDA_ARCH=86  # Replace with your GPU's target
+make -C SJARACNe cuda CUDA_ARCH="$CUDA_ARCH"
+SJARACNe/bin/sjaracne-cuda.exe --cuda-check
+```
+
+See the [CUDA workflow guide](SJARACNe/wdl/README.md#cuda-inference) for toolkit
+requirements and workflow settings.
 
 ## Quick start
 
@@ -207,6 +226,7 @@ sjaracne local --network-type TF -pb 0.002 --fixed-dpi \
 | `--dpi-offset VALUE` | Add a finite offset in `[0,1)` before the dynamic cap; default 0.025 for consensus-first, zero for DPI-first. Requires dynamic DPI. |
 | `--dpi-href`, `--dpi-slope`, `--dpi-max` | Adjust the dynamic tolerance schedule; incompatible with fixed DPI. Href remains 479 by default. |
 | `--consensus-order consensus-first` or `dpi-first` | Select operation order. Current defaults to consensus-first; legacy requires DPI-first. |
+| `--mi-backend cuda` | Use CUDA for MI scoring after the [CUDA build](#build-with-cuda). CPU is the default. Omit `--jobs` for a single GPU. |
 | `--no-network-qc` | Skip the final network QC report and metric tables. |
 | `--write-raw-graphs` | Retain per-seed graphs in workflow scratch. The current workflow otherwise accumulates scores in memory on the CPU. |
 | `--verify-raw-hashes` | Write raw graphs and verify their SHA-256 against producer receipts before consensus. |
@@ -215,24 +235,6 @@ sjaracne local --network-type TF -pb 0.002 --fixed-dpi \
 
 Run `sjaracne local --help` for all options. The [workflow guide](SJARACNe/wdl/README.md)
 covers tolerance formulas, verification options and task resources.
-
-### Optional CUDA inference
-
-After installing from source, build and check CUDA in Linux or WSL with an
-NVIDIA driver and `nvcc` on `PATH`.
-
-```bash
-make -C SJARACNe cuda
-SJARACNe/bin/sjaracne-cuda.exe --cuda-check
-```
-
-Add `--mi-backend cuda` to `sjaracne local` and omit `--jobs` for a single
-GPU. CPU and CUDA accumulate scores on the CPU by default. To retain the
-per-seed files, add `--write-raw-graphs -tmp "$HOME/sjaracne-scratch"`.
-The build defaults to `CUDA_ARCH=86` for the RTX 3060. For the RTX 5070 Laptop
-GPU, use `make -C SJARACNe cuda CUDA_ARCH=120`. See the
-[CUDA workflow guide](SJARACNe/wdl/README.md#cuda-inference) for toolkit
-requirements, other GPU targets, and benchmarks.
 
 ### Backward compatibility
 
