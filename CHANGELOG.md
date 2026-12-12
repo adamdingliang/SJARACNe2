@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.5.0
+
+- Add optional CUDA adaptive-partitioning MI on Linux and WSL, with eight
+  lanes per pair, FP32 scoring, and FP64 split decisions.
+- Accumulate CPU and CUDA consensus in memory by default. Use
+  `--write-raw-graphs` to retain the per-resample graphs.
+- Support WSL-native Sprocket scratch through `-tmp`.
+- Batch final Pearson and Spearman correlations, regression slopes, and
+  p-values. Reuse ranked expression values across edges that share a gene.
+
+## v0.4.1
+
+- Generate network QC reports by default after WDL and CWL reconstruction.
+  Reports include an HTML summary, a summary TSV, and a driver metrics TSV.
+- Add standalone `sjaracne qc` and a `--no-network-qc` workflow option.
+- Simplify native argument parsing and improve CWL output parity checks.
+
 ## v0.4.0
 
 First SJARACNe2 release, following legacy SJARACNe v0.3.0.

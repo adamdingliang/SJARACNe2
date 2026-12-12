@@ -15,7 +15,7 @@ from gene expression data. It builds transcription factor (TF) and signaling
 [Inputs](#inputs) · [Configuration](#configuration) ·
 [Outputs](#outputs) · [Documentation](#documentation) · [Citation](#citation)
 
-> [SJARACNe2 v0.4.1](https://github.com/adamdingliang/SJARACNe2/releases/tag/v0.4.1) is CPU-only. [CUDA inference](#optional-cuda-inference) is available on `develop`.
+> [SJARACNe2 v0.5.0](https://github.com/adamdingliang/SJARACNe2/releases/tag/v0.5.0) adds optional [CUDA inference](#optional-cuda-inference) on Linux and WSL.
 
 ## Features
 
@@ -66,7 +66,7 @@ manager. Install Sprocket separately as described above.
 The committed `uv.lock` pins dependencies. In a Linux or WSL terminal:
 
 ```bash
-git clone --branch v0.4.1 --depth 1 https://github.com/adamdingliang/SJARACNe2.git
+git clone --branch v0.5.0 --depth 1 https://github.com/adamdingliang/SJARACNe2.git
 cd SJARACNe2
 
 uv sync --locked --python 3.11
@@ -76,8 +76,7 @@ sprocket --version
 sjaracne local --help
 ```
 
-`uv sync` installs Python dependencies and builds the native executables.
-For the development workflow with network QC, use `--branch develop` in the clone command.
+`uv sync` installs Python dependencies and builds the native CPU executables.
 Install Sprocket separately and make it available on `PATH`. See the
 [environment guide](docs/uv.md) for other Python versions and pip installation,
 or [native installation](docs/native_build_installation.md) for build checks.
@@ -219,8 +218,8 @@ covers tolerance formulas, verification options and task resources.
 
 ### Optional CUDA inference
 
-Clone `develop` and follow the source install above. In Linux or WSL
-with an NVIDIA driver and `nvcc` on `PATH`, build and check CUDA:
+After installing from source, build and check CUDA in Linux or WSL with an
+NVIDIA driver and `nvcc` on `PATH`.
 
 ```bash
 make -C SJARACNe cuda
@@ -230,9 +229,10 @@ SJARACNe/bin/sjaracne-cuda.exe --cuda-check
 Add `--mi-backend cuda` to `sjaracne local` and omit `--jobs` for a single
 GPU. CPU and CUDA accumulate scores on the CPU by default. To retain the
 per-seed files, add `--write-raw-graphs -tmp "$HOME/sjaracne-scratch"`.
-The build defaults to `CUDA_ARCH=86` for the RTX 3060. See the
-[CUDA workflow guide](SJARACNe/wdl/README.md#cuda-inference)
-for other GPUs, batch settings, and benchmarks.
+The build defaults to `CUDA_ARCH=86` for the RTX 3060. For the RTX 5070 Laptop
+GPU, use `make -C SJARACNe cuda CUDA_ARCH=120`. See the
+[CUDA workflow guide](SJARACNe/wdl/README.md#cuda-inference) for toolkit
+requirements, other GPU targets, and benchmarks.
 
 ### Backward compatibility
 
@@ -287,10 +287,11 @@ Final files are published directly in the chosen output directory:
 | `parameter_info_.txt` | Native reconstruction and consensus parameters. |
 | `sjaracne_run.json` | Resolved options, runtime fingerprints, engine output location and run state. |
 
-Per-resample adjacency files, task logs and provenance are retained in the
-engine directory recorded in `sjaracne_run.json`. Correlations and regressions
-use the full input matrix. The output regression p-value is **not** an MI or
-consensus-edge probability.
+Task logs and provenance are retained in the engine directory recorded in
+`sjaracne_run.json`. For consensus-first runs, use `--write-raw-graphs` to
+retain per-resample adjacency files. Correlations and regressions use the full
+input matrix. The output regression p-value is **not** an MI or consensus-edge
+probability.
 
 ### Network QC
 

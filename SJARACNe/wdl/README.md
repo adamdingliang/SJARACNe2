@@ -231,8 +231,8 @@ The Make target defaults to `CUDA_ARCH=86` for the RTX 3060. Override it
 with `80` for A100, `90` for H100 or H200, `100` for B200, or `120` for
 the RTX 5070 Laptop GPU. Blackwell targets require CUDA Toolkit 12.8 or later.
 Run `SJARACNe/bin/sjaracne-cuda.exe --cuda-check` before starting the workflow.
-The end-to-end benchmarks used an RTX 3060. The other targets were checked
-by compiling the kernel.
+End-to-end workflows were validated on WSL2 with the RTX 3060 and RTX 5070
+Laptop GPU. Kernel compilation was checked for A100, H100, H200 and B200.
 [CUDA architectures](https://developer.nvidia.com/cuda/gpus) · [CUDA 12.8 release notes](https://docs.nvidia.com/cuda/archive/12.8.0/cuda-toolkit-release-notes/)
 
 For CUDA, build the optional executable with `make -C SJARACNe cuda` and
@@ -271,6 +271,10 @@ The TCGA-LUAD in-memory run took 25m 06s and produced byte-identical final
 networks compared with file-backed CUDA. Peak process RSS was 1.48 GiB
 for the collector and 0.90 GiB for the file-backed run.
 [Collector validation](https://github.com/adamdingliang/SJARACNe2/issues/34) · [AP-MI kernel experiments](../../tools/apmi_cuda/README.md)
+
+The 100-resample TCGA BLCA406 in-memory workflow took 18m 08s on the RTX 3060
+desktop and 8m 15.7s on the RTX 5070 laptop. Both final network files were
+byte-identical across the two runs.
 
 ### Published outputs
 
