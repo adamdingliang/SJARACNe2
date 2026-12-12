@@ -6,6 +6,8 @@ import argparse
 import math
 import logging
 import numbers
+from contextlib import ExitStack as _ExitStack
+from itertools import islice as _islice
 import numpy as np
 import pathlib
 import re
@@ -19,6 +21,8 @@ if __package__ in (None, ''):
 from SJARACNe.workflow_options import DEFAULT_MIN_RECURRENCE
 
 _UNSET = object()
+_ANNOTATION_BATCH_SIZE = 4096
+_GENE_BATCH_SIZE = 512
 
 
 def minimum_recurrence(value):
@@ -317,6 +321,95 @@ def create_consensus_network(
     return out_network_path
 
 
+def _cache_annotation_rows(expression, nodes, cache):
+    """Cache each gene's symbol, centered expression and average-tie ranks."""
+    uncached = iter(nodes)
+    while batch := list(_islice(uncached, _GENE_BATCH_SIZE)):
+        rows = [expression.loc[node].values for node in batch]
+        values = np.array([row[1:] for row in rows], dtype=np.float64)
+        for node, row in zip(batch, rows):
+            cache[node] = (str(row[0]), None)
+        sample_count = values.shape[1]
+        if sample_count < 4:
+            continue
+
+        # Keep SciPy's behavior for constant, nonfinite, ill-conditioned and
+        # unusually scaled rows, including overflow in linregress covariance.
+        with np.errstate(invalid="ignore", over="ignore", under="ignore"):
+            centered = values - values.mean(axis=1, keepdims=True)
+            norm = np.linalg.norm(centered, axis=1)
+            deviation = norm / math.sqrt(sample_count)
+            reliable = (np.isfinite(values).all(axis=1)
+                        & (deviation > 1e-8 * np.max(np.abs(values), axis=1))
+                        & (deviation > 1e-70) & (deviation < 1e70))
+        if not reliable.any():
+            continue
+
+        ranks = stats.rankdata(values[reliable], axis=1, method="average")
+        ranks -= (sample_count + 1) / 2
+        ranks /= np.linalg.norm(ranks, axis=1, keepdims=True)
+        normalized = centered[reliable] / norm[reliable, None]
+        genes = (node for node, use_batch in zip(batch, reliable) if use_batch)
+        for node, unit_expression, unit_ranks, magnitude in zip(genes, normalized, ranks, norm[reliable]):
+            cache[node] = (cache[node][0], (unit_expression, unit_ranks, magnitude))
+
+
+def _rowwise_correlation(left, right):
+    """Compute one dot product per edge without constructing an all-pairs matrix."""
+    return np.clip(np.einsum("ij,ij->i", np.stack(left), np.stack(right)), -1.0, 1.0)
+
+
+def _batched_edge_annotations(edges, cache, sample_count):
+    """Return four statistics per edge, with None selecting the SciPy path."""
+    annotations = [None] * len(edges)
+    indices, sources, targets = [], [], []
+    for i, (source, target, _) in enumerate(edges):
+        left, right = cache[source][1], cache[target][1]
+        if left is not None and right is not None:
+            indices.append(i)
+            sources.append(left)
+            targets.append(right)
+    if not indices:
+        return annotations
+
+    source_expression, source_ranks, source_norms = zip(*sources)
+    target_expression, target_ranks, target_norms = zip(*targets)
+    pearson = _rowwise_correlation(source_expression, target_expression)
+    spearman = _rowwise_correlation(source_ranks, target_ranks)
+    norm_ratio = np.divide(target_norms, source_norms)
+    slope = pearson * norm_ratio
+    degrees = sample_count - 2
+    # The same Student t statistic and endpoint guard as scipy.stats.linregress.
+    t = np.abs(pearson) * np.sqrt(degrees / ((1 - pearson + 1e-20) * (1 + pearson + 1e-20)))
+    p_value = 2 * stats.t.sf(t, degrees)
+    results = np.column_stack((pearson, spearman, slope, p_value))
+
+    # A different summation order can affect the last printed digit at a
+    # rounding midpoint or turn 0.0000 into -0.0000. Resolve those using SciPy.
+    reduction_error = 64 * sample_count * np.finfo(np.float64).eps
+    error = reduction_error * np.column_stack((np.ones(len(indices)), np.ones(len(indices)),
+                                               np.maximum(1, norm_ratio),
+                                               np.full(len(indices), math.sqrt(sample_count))))
+    scaled = np.abs(results) * 1e4
+    boundary = np.any(np.abs(scaled - (np.floor(scaled) + 0.5)) <= 1e4 * error, axis=1)
+    signed_zero = np.any(np.abs(results[:, :3]) <= error[:, :3], axis=1)
+    fallback = boundary | signed_zero
+    for i, stats_row, use_scipy in zip(indices, results, fallback):
+        if not use_scipy:
+            annotations[i] = stats_row
+    return annotations
+
+
+def _scipy_edge_annotations(expression, source, target):
+    """Preserve the per-edge behavior for exceptional or ambiguous results."""
+    left = expression.loc[source].values[1:].astype(float)
+    right = expression.loc[target].values[1:].astype(float)
+    slope, _, _, p_value, _ = stats.linregress(left, right)
+    spearman, _ = stats.spearmanr(left, right)
+    pearson, _ = stats.pearsonr(left, right)
+    return pearson, spearman, slope, p_value
+
+
 def create_enhanced_consensus_network(exp_mat, network, out_dir, subnet=None, *, preserve_mi=False):
     """ Add more information to a consensus network to create an enhanced network.
     Args:
@@ -341,67 +434,46 @@ def create_enhanced_consensus_network(exp_mat, network, out_dir, subnet=None, *,
     header = ("source", "target", "source.symbol", "target.symbol", "MI", "pearson",
               "spearman", "slope", "p-value")
 
-    # Read in subnetwork file
-    subnet_list = []
-    out_subnet = None
+    subnet_symbols = set()
     if subnet:
-        out_subnet = open(pathlib.PurePath(out_dir).joinpath("sub_" + out_file_name + ".txt"), "w")
         with open(subnet) as subnet_file:
-            for _id in subnet_file:
-                subnet_list.append(_id.split("\n")[0].strip())
+            subnet_symbols = {line.strip() for line in subnet_file}
 
-    exp = pd.read_csv(exp_mat, sep="\t", index_col=0)
-
-    exp_dict = dict()
-    with open(network, 'r') as fnet:
+    expression = pd.read_csv(exp_mat, sep="\t", index_col=0)
+    sample_count = expression.shape[1] - 1
+    cache = {}
+    with _ExitStack() as stack:
+        fnet = stack.enter_context(open(network, "r"))
         fnet.readline()
-        with open(pathlib.PurePath(out_dir).joinpath(out_file_name + ".txt"), 'w') as fout:
-            fout.write('\t'.join(header) + '\n')
-            for line in fnet:
-                tokens = line.split('\t')
-                node1 = tokens[0]
-                node2 = tokens[1]
+        fout = stack.enter_context(open(pathlib.PurePath(out_dir).joinpath(out_file_name + ".txt"), "w"))
+        out_subnet = None
+        if subnet:
+            subnet_path = pathlib.PurePath(out_dir).joinpath("sub_" + out_file_name + ".txt")
+            out_subnet = stack.enter_context(open(subnet_path, "w"))
+        fout.write("\t".join(header) + "\n")
+
+        while batch := list(_islice(fnet, _ANNOTATION_BATCH_SIZE)):
+            edges = []
+            for line in batch:
+                tokens = line.split("\t")
                 mi_token = tokens[2].rstrip("\r\n")
                 mi = float(mi_token)
                 if preserve_mi and (not math.isfinite(mi) or mi < 0):
                     raise ValueError("Preserved MI must be finite and nonnegative")
+                edges.append((tokens[0], tokens[1], mi_token if preserve_mi else f"{mi:.4f}"))
 
-                if node1 in exp_dict:
-                    temp = exp_dict[node1]
-                    gene_symbol1 = temp[0]
-                    exp_values1 = temp[1]
-                else:
-                    exp_symbol_values1 = exp.loc[node1].values
-                    gene_symbol1 = str(exp_symbol_values1[0])
-                    exp_values1 = exp_symbol_values1[1:].astype(float)
-                    exp_dict[node1] = (gene_symbol1, exp_values1)
-
-                if node2 in exp_dict:
-                    temp = exp_dict[node2]
-                    gene_symbol2 = temp[0]
-                    exp_values2 = temp[1]
-                else:
-                    exp_symbol_values2 = exp.loc[node2].values
-                    gene_symbol2 = str(exp_symbol_values2[0])
-                    exp_values2 = exp_symbol_values2[1:].astype(float)
-                    exp_dict[node2] = (gene_symbol2, exp_values2)
-
-                slope, intercept, r, p, stderr = stats.linregress(exp_values1, exp_values2)
-                scc, sp = stats.spearmanr(exp_values1, exp_values2)
-                pcc, pp = stats.pearsonr(exp_values1, exp_values2)
-
-                row = (node1, node2, gene_symbol1, gene_symbol2,
-                       mi_token if preserve_mi else "{0:.4f}".format(mi),
-                       "{0:.4f}".format(pcc), "{0:.4f}".format(scc),
-                       "{0:.4f}".format(slope), "{0:.4f}".format(p))
-                fout.write('\t'.join(row) + '\n')
-
-                if out_subnet is not None:
-                    if gene_symbol1 in subnet_list or gene_symbol2 in subnet_list:
-                        out_subnet.write('\t'.join(row) + '\n')
-
-    if out_subnet is not None:
-        out_subnet.close()
+            missing = dict.fromkeys(node for edge in edges for node in edge[:2] if node not in cache)
+            _cache_annotation_rows(expression, missing, cache)
+            annotations = _batched_edge_annotations(edges, cache, sample_count)
+            for (source, target, mi), values in zip(edges, annotations):
+                gene1, gene2 = cache[source][0], cache[target][0]
+                if values is None:
+                    values = _scipy_edge_annotations(expression, source, target)
+                row = (source, target, gene1, gene2, mi, *(f"{value:.4f}" for value in values))
+                line = "\t".join(row) + "\n"
+                fout.write(line)
+                if out_subnet is not None and (gene1 in subnet_symbols or gene2 in subnet_symbols):
+                    out_subnet.write(line)
 
 
 def uprob(n):

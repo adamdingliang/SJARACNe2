@@ -6,8 +6,13 @@ import unittest
 import tempfile
 import subprocess
 import sys
+import warnings
 from pathlib import Path
 from unittest import mock
+
+import pandas as pd
+from scipy import stats
+
 from SJARACNe.bin.create_consensus_network import create_consensus_network as cn
 from SJARACNe.bin.create_consensus_network import create_enhanced_consensus_network as ecn
 from SJARACNe.bin.create_consensus_network import consensus_probability
@@ -608,6 +613,139 @@ class TestEmptyConsensusNetwork(unittest.TestCase):
         self.assertIn(">  Consensus selection minimum recurrence\n", parameters)
         self.assertIn(">  Minimum recurrence 20 of 20\n", parameters)
         self.assertIn(">  Minimum recurrence fraction 1\n", parameters)
+
+
+class TestEnhancedConsensusNetwork(unittest.TestCase):
+    header = ("source\ttarget\tsource.symbol\ttarget.symbol\tMI\tpearson\t"
+              "spearman\tslope\tp-value")
+
+    @staticmethod
+    def write_inputs(root, genes, edges):
+        expression = root / "expression.exp"
+        sample_count = len(next(iter(genes.values()))) - 1
+        with expression.open("w", encoding="utf-8") as handle:
+            samples = [f"s{index}" for index in range(sample_count)]
+            handle.write("\t".join(["isoformId", "geneSymbol", *samples]) + "\n")
+            for gene, row in genes.items():
+                handle.write("\t".join([gene, *map(str, row)]) + "\n")
+        network = root / "consensus_network_3col_.txt"
+        with network.open("w", encoding="utf-8") as handle:
+            handle.write("source\ttarget\tMI\n")
+            for edge in edges:
+                handle.write("\t".join(edge) + "\n")
+        return expression, network
+
+    @staticmethod
+    def scipy_annotations(expression, edges, preserve_mi):
+        matrix = pd.read_csv(expression, sep="\t", index_col=0)
+        rows = []
+        for source, target, mi in edges:
+            source_row = matrix.loc[source].values
+            target_row = matrix.loc[target].values
+            x = source_row[1:].astype(float)
+            y = target_row[1:].astype(float)
+            regression = stats.linregress(x, y)
+            spearman = stats.spearmanr(x, y)[0]
+            pearson = stats.pearsonr(x, y)[0]
+            fields = (source, target, str(source_row[0]), str(target_row[0]),
+                      mi if preserve_mi else f"{float(mi):.4f}",
+                      f"{pearson:.4f}", f"{spearman:.4f}", f"{regression.slope:.4f}",
+                      f"{regression.pvalue:.4f}")
+            rows.append("\t".join(fields))
+        return rows
+
+    def test_batched_annotations_match_scipy_and_preserve_edge_order(self):
+        genes = {
+            "A": ("Alpha", 0, 1, 1, 2, 4, 4),
+            "B": ("Beta", 1, 1, 4, 2, 3, 3),
+            "C": ("", 3, 1, 4, 0, 2, 5),
+            "constant": ("Flat", 3, 3, 3, 3, 3, 3),
+            "near_constant": ("NearFlat", 1e14, 1e14 + 0.25, 1e14 + 0.5,
+                              1e14 + 0.75, 1e14 + 1.0, 1e14 + 1.5),
+            "near_perfect": ("NearPerfect", 0, 1, 1.000001, 2, 4, 4),
+            "round_boundary": ("Boundary", 0, 0.12345, 0.12345, 0.2469, 0.4938, 0.4938),
+            "zero_covariance": ("ZeroCovariance", 0, 1, -1, 3, -2, 2),
+            "extreme": ("Extreme", 1e180, -2e180, 3e180, 4e180, -3e180, 5e180),
+        }
+        edges = [
+            ("C", "A", "0.12345678901234567"),
+            ("A", "B", "4.00e-1"),
+            ("B", "A", "0.12345"),
+            ("C", "constant", "0.100"),
+            ("B", "C", "0.19"),
+            ("A", "C", "0.117"),
+            ("near_constant", "C", "0.611"),
+            ("A", "near_perfect", "0.561"),
+            ("extreme", "B", "0.002"),
+            ("A", "round_boundary", "0.99"),
+            ("A", "zero_covariance", "0.211"),
+            ("C", "B", "0.4"),
+            ("A", "B", "0.561000"),
+        ]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            expression, network = self.write_inputs(root, genes, edges)
+            subnet = root / "subnet.txt"
+            subnet.write_text("Beta\n", encoding="utf-8")
+            for preserve_mi in (False, True):
+                with self.subTest(preserve_mi=preserve_mi), warnings.catch_warnings():
+                    warnings.simplefilter("ignore", RuntimeWarning)
+                    expected = self.scipy_annotations(expression, edges, preserve_mi)
+                    output = root / ("preserved" if preserve_mi else "rounded")
+                    with mock.patch.object(CONSENSUS_MODULE, "_ANNOTATION_BATCH_SIZE", 3):
+                        ecn(expression, network, output, subnet, preserve_mi=preserve_mi)
+                    self.assertEqual(
+                        (output / "consensus_network_ncol_.txt").read_text(encoding="utf-8").splitlines(),
+                        [self.header, *expected],
+                    )
+                    self.assertEqual(
+                        (output / "sub_consensus_network_ncol_.txt").read_text(encoding="utf-8").splitlines(),
+                        [row for (source, target, _), row in zip(edges, expected) if "B" in (source, target)],
+                    )
+
+    def test_two_sample_annotations_match_scipy(self):
+        genes = {"A": ("Alpha", 2, 4), "B": ("Beta", 0, -1), "C": ("Flat", 9, 9)}
+        edges = [("A", "B", "0.561"), ("A", "C", "0.881")]
+        with tempfile.TemporaryDirectory() as temporary, warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            root = Path(temporary)
+            expression, network = self.write_inputs(root, genes, edges)
+            ecn(expression, network, root, preserve_mi=True)
+            self.assertEqual(
+                (root / "consensus_network_ncol_.txt").read_text(encoding="utf-8").splitlines(),
+                [self.header, *self.scipy_annotations(expression, edges, preserve_mi=True)],
+            )
+
+    def test_constant_source_keeps_linregress_failure(self):
+        genes = {"A": ("Flat", 4, 4, 4), "B": ("Beta", 1, 2, 5)}
+        edges = [("A", "B", "0.4")]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            expression, network = self.write_inputs(root, genes, edges)
+            with self.assertRaisesRegex(ValueError, r"all x values are identical"):
+                ecn(expression, network, root, preserve_mi=True)
+
+    def test_nonfinite_expression_keeps_scipy_behavior(self):
+        edges = [("A", "B", "0.4")]
+        for value in (float("nan"), float("inf")):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as temporary, warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                root = Path(temporary)
+                genes = {"A": ("Alpha", 1, 2, 3, 4), "B": ("Beta", 1, value, 4, 2)}
+                expression, network = self.write_inputs(root, genes, edges)
+                try:
+                    expected = self.scipy_annotations(expression, edges, preserve_mi=True)
+                except ValueError as error:
+                    # Pearson releases differ in whether nonfinite samples raise or yield NaN.
+                    with self.assertRaises(ValueError) as raised:
+                        ecn(expression, network, root, preserve_mi=True)
+                    self.assertEqual(str(raised.exception), str(error))
+                else:
+                    ecn(expression, network, root, preserve_mi=True)
+                    self.assertEqual(
+                        (root / "consensus_network_ncol_.txt").read_text(encoding="utf-8").splitlines(),
+                        [self.header, *expected],
+                    )
 
 if __name__ == '__main__':
     unittest.main()
