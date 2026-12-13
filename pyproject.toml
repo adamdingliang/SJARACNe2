@@ -16,7 +16,10 @@ authors = [
     {name = "Liang Ding", email = "liang.ding@stjude.org"},
     {name = "Jiyang Yu", email = "jiyang.yu@stjude.org"},
 ]
-dependencies = ["numpy>=1.20.1", "pandas>=1.2.3", "scipy>=1.7.3"]
+dependencies = [
+    "numba>=0.65.1", "numpy>=1.20.1", "pandas>=1.2.3",
+    "plotly>=6.0", "scipy>=1.7.3",
+]
 
 [project.optional-dependencies]
 cwl = ["cwltool>=3.0.20201117141248"]
@@ -60,6 +63,7 @@ cache-keys = [
     {file = "MANIFEST.in"}, {file = "README.md"},
     {file = "SJARACNe/Makefile"}, {file = "SJARACNe/src/*.cpp"},
     {file = "SJARACNe/src/*.h"}, {file = "tools/apmi_null_generator.cpp"},
+    {file = "SJARACNe/src/cuda/*"},
     {file = "SJARACNe/*.py"}, {file = "SJARACNe/bin/*.py"},
     {file = "SJARACNe/config/*"}, {file = "SJARACNe/cwl/*.cwl"},
     {file = "SJARACNe/wdl/*"},
@@ -69,3 +73,6 @@ cache-keys = [
 build = {requires-python = ">=3.11"}
 regression = {requires-python = ">=3.11"}
 coverage = {requires-python = ">=3.11"}
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

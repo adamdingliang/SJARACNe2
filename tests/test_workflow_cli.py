@@ -3,6 +3,7 @@ from contextlib import ExitStack
 import importlib
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -36,55 +37,79 @@ class TestWorkflowCli(unittest.TestCase):
             result = CLI.main(self.base if arguments is None else arguments)
         return result, launch
 
+    def fake_final_outputs(self, folder, prefix=""):
+        filenames = CLI.FINAL_OUTPUTS
+        if self.read_job().get(prefix + "network_qc"):
+            filenames = filenames | CLI.NETWORK_QC_OUTPUTS
+        qc_content = {
+            "network_qc_html": "<!doctype html><title>Network QC</title>\n",
+            "network_qc_summary": "metric\tvalue\nnodes\t2\n",
+            "network_qc_drivers": (
+                "driver\ttarget_count\tbetweenness\tgeneSymbol\tincoming_edges\ttotal_edges\n"
+                "A\t1\tNA\tAlpha\t0\t1\n"
+            ),
+        }
+        values = {}
+        for key, filename in filenames.items():
+            path = folder / filename
+            path.write_text(qc_content.get(key, "scientific output: " + key + "\n"), encoding="utf-8")
+            values[prefix + key] = str(path)
+        return values
+
     def fake_engine(self, command):
+        manifest = json.loads((self.output / "sjaracne_run.json").read_text())
+        in_memory = manifest["in_memory_consensus"]
+        verify_hashes = manifest["verify_raw_hashes"]
+        verification_method = "sha256" if verify_hashes else ("not-applicable" if in_memory else "not-reverified")
         if "--output-dir" not in command:
             output = Path(command[command.index("--outdir") + 1])
             output.mkdir(parents=True, exist_ok=True)
-            for key, filename in CLI.FINAL_OUTPUTS.items():
-                (output / filename).write_text("scientific output: " + key + "\n", encoding="utf-8")
-            manifest = json.loads((self.output / "sjaracne_run.json").read_text())
+            self.fake_final_outputs(output)
             if manifest['scientific_options']['consensus_order'] == 'consensus-first':
                 for name in ('consensus.native.stdout.txt', 'consensus.native.stderr.txt'):
                     (output / name).write_text('', encoding='utf-8')
                 prepared = output / 'parameters.json'
                 prepared.write_text(json.dumps({'schema': CLI.PARAMETER_SCHEMA,
                     'runtime': manifest['runtime'], 'parameters': manifest['scientific_options'],
+                    'mi_backend': manifest['mi_backend'],
+                    'in_memory_consensus': in_memory,
                     'input_sha256': manifest['original_input_sha256'],
                     'original_input_sha256': manifest['original_input_sha256']}), encoding='utf-8')
                 (output / 'consensus_provenance.json').write_text(json.dumps({
                     'schema': 'sjaracne-consensus-v1', 'returncode': 0,
                     'runtime': manifest['runtime'], 'parameters': manifest['scientific_options'],
+                    'mi_backend': manifest['mi_backend'],
+                    'in_memory_consensus': in_memory,
                     'prepared_settings_sha256': CLI.sha256(prepared),
                     'input_sha256': manifest['original_input_sha256'],
-                    'raw_hash_verification': {'requested': manifest['verify_raw_hashes'],
-                        'performed': manifest['verify_raw_hashes'],
-                        'method': 'sha256' if manifest['verify_raw_hashes'] else 'not-reverified'},
+                    'raw_hash_verification': {'requested': verify_hashes, 'performed': verify_hashes,
+                        'method': verification_method},
                     'output_sha256': {name: CLI.sha256(output / name) for name in CLI.FINAL_OUTPUTS.values()}
                 }), encoding='utf-8')
             return 0
         engine_root = Path(command[command.index("--output-dir") + 1])
         run = engine_root / "runs/SJARACNe/2026-test-run"
         run.mkdir(parents=True)
-        manifest = json.loads((self.output / "sjaracne_run.json").read_text())
-        values = {}
-        for key, filename in CLI.FINAL_OUTPUTS.items():
-            path = run / filename
-            path.write_text("scientific output: " + key + "\n", encoding="utf-8")
-            values["SJARACNe." + key] = str(path)
+        values = self.fake_final_outputs(run, prefix="SJARACNe.")
+        if in_memory:
+            values["SJARACNe.adjacencies"] = []
         prepared = run / "parameters.json"
         prepared.write_text(json.dumps({"schema": CLI.PARAMETER_SCHEMA,
             "runtime": manifest["runtime"], "parameters": manifest["scientific_options"],
+            "mi_backend": manifest["mi_backend"],
+            "in_memory_consensus": in_memory,
             "input_sha256": manifest["original_input_sha256"],
             "original_input_sha256": manifest["original_input_sha256"]}), encoding="utf-8")
         values["SJARACNe.parameters"] = str(prepared)
         evidence = run / 'consensus_provenance.json'
         evidence.write_text(json.dumps({'schema': 'sjaracne-consensus-v1', 'returncode': 0,
             'runtime': manifest['runtime'], 'parameters': manifest['scientific_options'],
+            'mi_backend': manifest['mi_backend'],
+            'in_memory_consensus': in_memory,
             'prepared_settings_sha256': CLI.sha256(prepared),
             'input_sha256': manifest['original_input_sha256'],
-            'raw_hash_verification': {'requested': manifest['verify_raw_hashes'],
-                'performed': manifest['verify_raw_hashes'],
-                'method': 'sha256' if manifest['verify_raw_hashes'] else 'not-reverified'},
+            'raw_hash_verification': {'requested': verify_hashes, 'performed': verify_hashes,
+                'method': verification_method},
             'output_sha256': {name: CLI.sha256(run / name) for name in CLI.FINAL_OUTPUTS.values()}}), encoding='utf-8')
         values['SJARACNe.consensus_provenance'] = str(evidence)
         (run / "outputs.json").write_text(json.dumps(values), encoding="utf-8")
@@ -106,13 +131,141 @@ class TestWorkflowCli(unittest.TestCase):
                            "subsample_spec": "80%", "min_recurrence": 20}.items():
             self.assertEqual(job["SJARACNe." + key], value)
         self.assertEqual(job["SJARACNe.exp_file"], str(self.expression))
+        self.assertIs(job["SJARACNe.write_raw_graphs"], False)
+        self.assertEqual(job["SJARACNe.consensus_workers"], 4)
         self.assertIn("cpu = 4", (self.output / "sprocket.toml").read_text())
         record = json.loads((self.output / "sjaracne_run.json").read_text())
         self.assertEqual(record["state"], "complete")
         self.assertEqual(record["engine"], "sprocket")
+        self.assertEqual(record["mi_backend"], "cpu")
+        self.assertNotIn("SJARACNe.cuda_seeds_per_task", job)
         for filename in CLI.FINAL_OUTPUTS.values():
             self.assertTrue((self.output / filename).is_file())
-        self.assertEqual(len(record["published_outputs"]), 4)
+        self.assertLessEqual(CLI.FINAL_OUTPUTS.keys(), record["published_outputs"].keys())
+
+    def test_cuda_backend_is_forwarded_and_scatter_is_serial_in_both_engines(self):
+        variables = mock.patch.dict(CLI.os.environ, {"CUDA_VISIBLE_DEVICES": "0"})
+        variables.start()
+        self.addCleanup(variables.stop)
+        for engine in ("sprocket", "cwl"):
+            with self.subTest(engine=engine), mock.patch.object(CLI, "check_cuda", return_value="NVIDIA test GPU") as probe:
+                self.output = self.root / engine
+                result, launch = self.invoke(self.base[:-1] + [str(self.output), "--engine", engine,
+                                                             "--mi-backend", "cuda", "--no-network-qc"])
+                self.assertEqual(result, 0)
+                probe.assert_called_once_with()
+                manifest = json.loads((self.output / "sjaracne_run.json").read_text())
+                self.assertEqual(manifest["mi_backend"], "cuda")
+                self.assertEqual(manifest["cuda_device"], "NVIDIA test GPU")
+                self.assertIs(manifest["in_memory_consensus"], True)
+                self.assertEqual(manifest["consensus_workers"], 1)
+                self.assertNotIn("mi_backend", manifest["scientific_options"])
+                if engine == "sprocket":
+                    self.assertEqual(self.read_job()["SJARACNe.mi_backend"], "cuda")
+                    self.assertEqual(self.read_job()["SJARACNe.cuda_seeds_per_task"], 10)
+                    self.assertEqual(manifest["cuda_seeds_per_task"], 10)
+                    self.assertIn("concurrency = 1", (self.output / "sprocket.toml").read_text())
+                else:
+                    self.assertEqual(self.read_job()["mi_backend"], "cuda")
+                    self.assertNotIn("cuda_seeds_per_task", self.read_job())
+                    command = launch.call_args.args[0]
+                    self.assertNotIn("--parallel", command)
+                    preserved = [value for flag, value in zip(command, command[1:]) if flag == "--preserve-environment"]
+                    self.assertIn("CUDA_VISIBLE_DEVICES", preserved)
+
+    def test_cuda_batch_size_one_uses_the_single_seed_workflow(self):
+        with mock.patch.object(CLI, "check_cuda", return_value="NVIDIA test GPU"):
+            result, _ = self.invoke(self.base + ["--mi-backend", "cuda", "--cuda-seeds-per-task", "1",
+                                                "--no-network-qc"])
+        self.assertEqual(result, 0)
+        self.assertEqual(self.read_job()["SJARACNe.cuda_seeds_per_task"], 1)
+
+    def test_cpu_and_cwl_reject_cuda_batch_size(self):
+        for options in ((), ("--engine", "cwl", "--mi-backend", "cuda")):
+            with self.subTest(options=options):
+                with self.assertRaises(SystemExit):
+                    self.invoke(self.base + ["--cuda-seeds-per-task", "10", "--no-network-qc", *options])
+                self.assertFalse(self.output.exists())
+
+    def test_in_memory_cuda_consensus_rejects_incompatible_options_before_launch(self):
+        cases = (
+            ((), "requires Sprocket with --mi-backend cuda"),
+            (("--engine", "cwl", "--mi-backend", "cuda"), "requires Sprocket with --mi-backend cuda"),
+            (("--mi-backend", "cuda", "--verify-raw-hashes"), "requires raw adjacency files"),
+            (("--mi-backend", "cuda", "--write-raw-graphs"), "conflicts with"),
+        )
+        for options, error in cases:
+            with self.subTest(options=options), mock.patch.object(CLI, "check_cuda") as probe, \
+                    mock.patch.object(CLI.sys, "stderr", io.StringIO()) as stderr:
+                with self.assertRaises(SystemExit):
+                    self.invoke(self.base + ["--cuda-in-memory-consensus", "--no-network-qc", *options],
+                                callback=lambda command: self.fail("engine launched"))
+                self.assertIn(error, stderr.getvalue())
+                probe.assert_not_called()
+                self.assertFalse(self.output.exists())
+
+    def test_cuda_workflow_rejects_unsupported_order_and_scheduler_options_early(self):
+        cases = (("--consensus-order", "dpi-first"), ("--jobs", "2"),
+                 ("--sprocket-config", "custom.toml"))
+        for options in cases:
+            with self.subTest(options=options), mock.patch.object(CLI, "check_cuda") as probe:
+                with self.assertRaises(SystemExit):
+                    self.invoke(self.base + ["--mi-backend", "cuda", "--no-network-qc", *options])
+                probe.assert_not_called()
+                self.assertFalse(self.output.exists())
+
+    def test_cuda_preflight_failure_never_runs_or_falls_back_to_cpu(self):
+        with mock.patch.object(CLI, "check_cuda", side_effect=ValueError("no CUDA device")), \
+                mock.patch.object(CLI.sys, "stderr", io.StringIO()) as stderr:
+            with self.assertRaises(SystemExit):
+                self.invoke(self.base + ["--mi-backend", "cuda", "--no-network-qc"],
+                            callback=lambda command: self.fail("engine launched"))
+            self.assertIn("no CUDA device", stderr.getvalue())
+            self.assertFalse(self.output.exists())
+
+    def test_qc_defaults_on_and_can_be_disabled_for_both_engines(self):
+        for engine, order in (("sprocket", "consensus-first"), ("cwl", "consensus-first"), ("cwl", "dpi-first")):
+            for enabled in (True, False):
+                with self.subTest(engine=engine, order=order, enabled=enabled):
+                    self.output = self.root / f"qc_{engine}_{order}_{enabled}"
+                    arguments = self.base[:-1] + [
+                        str(self.output), "--engine", engine, "--consensus-order", order,
+                    ]
+                    if not enabled:
+                        arguments.append("--no-network-qc")
+                    result, _ = self.invoke(arguments)
+                    self.assertEqual(result, 0)
+
+                    key = "SJARACNe.network_qc" if engine == "sprocket" else "network_qc"
+                    self.assertIs(self.read_job()[key], enabled)
+                    record = json.loads((self.output / "sjaracne_run.json").read_text())
+                    self.assertEqual(record["state"], "complete")
+                    self.assertIs(record["network_qc"], enabled)
+                    self.assertNotIn("network_qc", record["scientific_options"])
+
+                    expected_outputs = CLI.FINAL_OUTPUTS | CLI.NETWORK_QC_OUTPUTS if enabled else CLI.FINAL_OUTPUTS
+                    self.assertEqual(record["published_outputs"], {
+                        name: {"path": str(self.output / filename), "sha256": CLI.sha256(self.output / filename)}
+                        for name, filename in expected_outputs.items()
+                    })
+                    for filename in CLI.NETWORK_QC_OUTPUTS.values():
+                        self.assertEqual((self.output / filename).exists(), enabled)
+
+    def test_missing_qc_dependencies_are_checked_only_when_qc_is_enabled(self):
+        diagnostic = io.StringIO()
+        with mock.patch.object(CLI, "find_spec", return_value=None) as find_spec, \
+                mock.patch.object(CLI.sys, "stderr", diagnostic):
+            with self.assertRaises(SystemExit):
+                self.invoke()
+            find_spec.assert_has_calls([mock.call("numba"), mock.call("plotly")], any_order=True)
+            self.assertIn("numba", diagnostic.getvalue())
+            self.assertIn("plotly", diagnostic.getvalue())
+            self.assertFalse(self.output.exists())
+
+            find_spec.reset_mock()
+            result, _ = self.invoke(self.base + ["--no-network-qc"])
+            self.assertEqual(result, 0)
+            find_spec.assert_not_called()
 
     def test_raw_hash_verification_defaults_off_outside_scientific_options(self):
         self.invoke()
@@ -131,11 +284,30 @@ class TestWorkflowCli(unittest.TestCase):
                 arguments[arguments.index("-o") + 1] = str(self.output)
                 self.invoke(arguments + ["--engine", engine, "--verify-raw-hashes"])
                 job = self.read_job()
-                key = "SJARACNe.verify_raw_hashes" if engine == "sprocket" else "verify_raw_hashes"
-                self.assertIs(job[key], True)
+                prefix = "SJARACNe." if engine == "sprocket" else ""
+                self.assertIs(job[prefix + "verify_raw_hashes"], True)
+                self.assertIs(job[prefix + "write_raw_graphs"], True)
                 record = json.loads((self.output / "sjaracne_run.json").read_text())
                 self.assertIs(record["verify_raw_hashes"], True)
                 self.assertNotIn("verify_raw_hashes", record["scientific_options"])
+
+    def test_raw_graph_opt_in_preserves_scratch_selection(self):
+        scratch = self.root / "raw graph scratch"
+        for engine in ("sprocket", "cwl"):
+            with self.subTest(engine=engine):
+                self.output = self.root / engine
+                self.invoke(self.base[:-1] + [str(self.output), "--engine", engine, "--no-network-qc",
+                                             "--write-raw-graphs", "-tmp", str(scratch)])
+                prefix = "SJARACNe." if engine == "sprocket" else ""
+                self.assertIs(self.read_job()[prefix + "write_raw_graphs"], True)
+                record = json.loads((self.output / "sjaracne_run.json").read_text())
+                self.assertIs(record["in_memory_consensus"], False)
+                self.assertIs(record["write_raw_graphs"], True)
+                self.assertTrue(Path(record["engine_output_dir"]).is_relative_to(scratch))
+
+    def test_collector_limits_workers_to_local_memory_budget(self):
+        self.invoke(self.base + ["--jobs", "8", "--memory", "8 GiB", "--no-network-qc"])
+        self.assertEqual(self.read_job()["SJARACNe.consensus_workers"], 2)
 
     def test_wdl_dpi_first_accepts_hash_verification_but_legacy_cwl_rejects_it(self):
         self.invoke(self.base + ["--consensus-order", "dpi-first", "--verify-raw-hashes"])
@@ -280,10 +452,11 @@ class TestWorkflowCli(unittest.TestCase):
             self.invoke(tool=missing)
         self.assertFalse(self.output.exists())
 
-    def test_help_advertises_only_local_workflow_routes(self):
+    def test_help_advertises_local_workflow_and_standalone_qc(self):
         help_text = CLI.build_parser().format_help()
         self.assertIn('local', help_text)
         self.assertIn('run', help_text)
+        self.assertIn('qc', help_text)
         self.assertNotRegex(help_text, r'\blsf\b')
 
     def test_retired_lsf_route_fails_before_dependencies_or_outputs(self):
@@ -414,14 +587,21 @@ class TestWorkflowCli(unittest.TestCase):
                 self.assertFalse((self.output / "consensus_network_ncol_.txt").exists())
 
     def test_scratch_parent_contents_survive_and_execution_uses_new_child(self):
-        scratch = self.root / "scratch"
+        scratch = self.root / "scratch with spaces"
         scratch.mkdir()
         keep = scratch / "keep"
         keep.write_text("unchanged")
-        self.invoke(self.base + ["-tmp", str(scratch)])
+        with mock.patch.dict(os.environ, {"HOME": str(self.root), "USERPROFILE": str(self.root)}):
+            result, launch = self.invoke(self.base + ["--no-network-qc", "-tmp", "~/scratch with spaces"])
+        self.assertEqual(result, 0)
         record = json.loads((self.output / "sjaracne_run.json").read_text())
-        self.assertEqual(Path(record["engine_output_dir"]).parent, scratch)
-        self.assertTrue(Path(record["engine_output_dir"]).name.startswith("sjaracne-sprocket-"))
+        engine_output = Path(record["engine_output_dir"])
+        self.assertEqual(engine_output.parent, scratch)
+        self.assertTrue(engine_output.name.startswith("sjaracne-sprocket-"))
+        command = launch.call_args.args[0]
+        self.assertEqual(Path(command[command.index("--output-dir") + 1]), engine_output)
+        for filename in CLI.FINAL_OUTPUTS.values():
+            self.assertTrue((self.output / filename).is_file(), filename)
         self.assertEqual(keep.read_text(), "unchanged")
 
     def test_version_mismatch_and_missing_tool_are_clear_errors(self):

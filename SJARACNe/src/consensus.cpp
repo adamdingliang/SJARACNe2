@@ -180,25 +180,6 @@ private:
    bool dataStarted, dpiHeaderSeen;
 };
 
-// File-major input order needs state for every source until the last run has
-// contributed. Separate arrays avoid padding each (double, uint32_t) pair to
-// 16 bytes. Rows own their storage so conversion to Matrix can release it before
-// the next row is exported; these arrays are never spilled to temporary files.
-struct ConsensusAccumulatorRow
-{
-   explicit ConsensusAccumulatorRow(std::size_t genes)
-      : sums(genes, 0.0), counts(genes, 0) { }
-
-   std::vector<double> sums;
-   std::vector<std::uint32_t> counts;
-
-   void release()
-   {
-      std::vector<double>().swap(sums);
-      std::vector<std::uint32_t>().swap(counts);
-   }
-};
-
 // Reject range errors and trailing junk instead of silently accepting a prefix.
 // Zero is valid: support is recorded by an edge's presence, not a positive MI.
 double parseMi(const std::string& token, const RawReader& reader)
@@ -213,6 +194,133 @@ double parseMi(const std::string& token, const RawReader& reader)
 }
 
 } // namespace
+
+void ConsensusAccumulator::Row::release()
+{
+   std::vector<double>().swap(sums);
+   std::vector<std::uint32_t>().swap(counts);
+}
+
+ConsensusAccumulator::ConsensusAccumulator(std::size_t genes, const std::vector<int>& sourceIds)
+   : geneCount(genes), sources(sourceIds)
+{
+   if (geneCount > static_cast<std::size_t>(INT_MAX))
+      throw std::string("Consensus gene count exceeds the supported marker-index range.");
+   std::set<int> uniqueSources;
+   for (int source : sources)
+      if (source < 0 || static_cast<std::size_t>(source) >= geneCount || !uniqueSources.insert(source).second)
+         throw std::string("Consensus requires distinct valid reconstructed source IDs.");
+
+   // Separate sums and counts avoid padding each directed edge tally to 16 bytes.
+   const std::size_t maximum = std::numeric_limits<std::size_t>::max();
+   const std::size_t bytesPerCell = sizeof(double) + sizeof(std::uint32_t);
+   if (geneCount != 0 && sources.size() > maximum / geneCount)
+      throw std::string("Consensus accumulator dimensions overflow the addressable size.");
+   const std::size_t cells = sources.size() * geneCount;
+   if (cells > maximum / bytesPerCell)
+      throw std::string("Consensus accumulator byte count exceeds the addressable size.");
+   accumulatorBytes = cells * bytesPerCell;
+   try
+   {
+      rows.reserve(sources.size());
+      for (std::size_t source = 0; source < sources.size(); ++source)
+         rows.emplace_back(geneCount);
+   }
+   catch (const std::exception& error)
+   {
+      std::ostringstream message;
+      message << "Cannot allocate sequential consensus accumulators for H=" << sources.size()
+              << " and G=" << geneCount << " (" << accumulatorBytes
+              << " bytes for MI sums/support; expression data and the retained graph need additional memory): "
+              << error.what();
+      throw message.str();
+   }
+}
+
+bool ConsensusAccumulator::addEdge(std::size_t source, int target, double mi)
+{
+   Row& row = rows[source];
+   row.sums[target] += mi;
+   if (!std::isfinite(row.sums[target]))
+      return false;
+   // A present zero counts. Seed counts are bounded by INT_MAX.
+   ++row.counts[target];
+   return true;
+}
+
+std::uint64_t ConsensusAccumulator::addSeed(const Matrix& matrix, int seed)
+{
+   if (finished || seed <= 0 || static_cast<std::size_t>(seed) != completedSeeds + 1)
+      throw std::string("In-memory consensus requires each seed once in increasing order from 1.");
+   if (matrix.sourceRowCount() != sources.size())
+      throw std::string("In-memory consensus seed has a different source row count.");
+
+   std::vector<std::uint32_t> seen(geneCount, 0);
+   std::uint64_t edges = 0;
+   for (std::size_t source = 0; source < sources.size(); ++source)
+   {
+      const int sourceId = sources[source];
+      if (!matrix.hasAdjacencyRow(sourceId) || static_cast<std::size_t>(sourceId) >= matrix.nmv.size())
+         throw std::string("In-memory consensus seed is missing a requested source row.");
+      const std::uint32_t stamp = static_cast<std::uint32_t>(source + 1);
+      for (const AdjacencyEdge& edge : matrix.nmv[sourceId])
+      {
+         const int target = edge.target;
+         if (target < 0 || static_cast<std::size_t>(target) >= geneCount || target == sourceId
+             || edge.intermediate >= 0 || !std::isfinite(edge.mutinfo) || edge.mutinfo < 0.0)
+            throw std::string("Invalid directed edge in in-memory consensus seed.");
+         if (seen[target] == stamp)
+            throw std::string("Duplicate target within an in-memory consensus seed row.");
+         seen[target] = stamp;
+         if (!addEdge(source, target, edge.mutinfo))
+            throw std::string("MI sum overflow in in-memory consensus seed.");
+         ++edges;
+      }
+   }
+   ++completedSeeds;
+   return edges;
+}
+
+void ConsensusAccumulator::finish(Microarray_Set& data, Matrix& matrix, Parameter& p)
+{
+   if (finished || data.markerset.size() != geneCount)
+      throw std::string("Cannot finalize consensus with a reused tally or a different marker count.");
+   if (p.minRecurrence < 1 || static_cast<std::size_t>(p.minRecurrence) > completedSeeds)
+      throw std::string("Minimum recurrence exceeds the number of completed consensus inputs or is less than one.");
+
+   matrix.nmv.assign(geneCount, AdjacencyRow());
+   matrix.adjacencyRowsPresent.assign(geneCount, false);
+   p.consensusRuns = completedSeeds;
+   p.consensusUnionEdges = p.consensusCandidateEdges = 0;
+   const std::uint32_t minimum = static_cast<std::uint32_t>(p.minRecurrence);
+   for (std::size_t source = 0; source < sources.size(); ++source)
+   {
+      const int sourceId = sources[source];
+      Row& accumulated = rows[source];
+      matrix.markAdjacencyRow(sourceId);
+      data.markerset[sourceId].isActive = true;
+      AdjacencyRow& selected = matrix.nmv[sourceId];
+      std::size_t retained = 0;
+      for (std::size_t target = 0; target < geneCount; ++target)
+      {
+         if (accumulated.counts[target] != 0)
+            ++p.consensusUnionEdges;
+         if (accumulated.counts[target] >= minimum)
+            ++retained;
+      }
+      selected.reserve(retained);
+      for (std::size_t target = 0; target < geneCount; ++target)
+         if (accumulated.counts[target] >= minimum)
+            selected.push_back(AdjacencyEdge(static_cast<int>(target),
+               accumulated.sums[target] / accumulated.counts[target]));
+      p.consensusCandidateEdges += retained;
+      // Keep empty requested rows for dynamic-DPI H and release dense storage
+      // as the corresponding sparse K-selected row becomes available.
+      accumulated.release();
+   }
+   matrix.compactRows();
+   finished = true;
+}
 
 void validateNativeOutputPaths(const Parameter& p,
                                const std::vector<std::string>& rawInputs)
@@ -242,45 +350,12 @@ std::vector<std::string> buildConsensusFromManifest(
    validateNativeOutputPaths(p, paths);
 
    const std::size_t geneCount = data.markerset.size();
-   if (geneCount > static_cast<std::size_t>(INT_MAX))
-      throw std::string("Consensus gene count exceeds the supported marker-index range.");
-   std::set<int> uniqueSources;
-   for (std::vector<int>::const_iterator source = sources.begin(); source != sources.end(); ++source)
-      if (*source < 0 || static_cast<std::size_t>(*source) >= geneCount || !uniqueSources.insert(*source).second)
-         throw std::string("Consensus requires distinct valid reconstructed source IDs.");
+   ConsensusAccumulator accumulator(geneCount, sources);
    // Internal accession strings include a leading marker; raw files contain
    // the external ID. Gene indices also define deterministic target order.
    std::unordered_map<std::string, int> geneIds;
    for (std::size_t i = 0; i < geneCount; ++i)
       geneIds.insert(std::make_pair(data.markerset[i].accnum.substr(1), static_cast<int>(i)));
-
-   // Trade the former 100-way interleaved disk reads for dense in-RAM state.
-   // At H=9464 and G=29841, these arrays cost about 3.16 GiB. Check products
-   // before allocation; the retained graph/expression/parser need extra memory.
-   const std::size_t maximum = std::numeric_limits<std::size_t>::max();
-   const std::size_t bytesPerCell = sizeof(double) + sizeof(std::uint32_t);
-   if (geneCount != 0 && sources.size() > maximum / geneCount)
-      throw std::string("Consensus accumulator dimensions overflow the addressable size.");
-   const std::size_t cells = sources.size() * geneCount;
-   if (cells > maximum / bytesPerCell)
-      throw std::string("Consensus accumulator byte count exceeds the addressable size.");
-   const std::size_t accumulatorBytes = cells * bytesPerCell;
-   std::vector<ConsensusAccumulatorRow> accumulators;
-   try
-   {
-      accumulators.reserve(sources.size());
-      for (std::size_t source = 0; source < sources.size(); ++source)
-         accumulators.emplace_back(geneCount);
-   }
-   catch (const std::exception& error)
-   {
-      std::ostringstream message;
-      message << "Cannot allocate sequential consensus accumulators for H=" << sources.size()
-              << " and G=" << geneCount << " (" << accumulatorBytes
-              << " bytes for MI sums/support; expression data and the retained graph need additional memory): "
-              << error.what();
-      throw message.str();
-   }
 
    // One stamp vector detects duplicate targets in the current source row.
    // Clear it once per file, then stamp by source ordinal, not run number:
@@ -302,7 +377,6 @@ std::vector<std::string> buildConsensusFromManifest(
             reader.fail("expected source row '" + expected + "' in supplied hub-list order");
          if (firstTab == std::string::npos)
             continue; // Explicit empty source row, never an absent row.
-         ConsensusAccumulatorRow& accumulated = accumulators[source];
          const std::uint32_t stamp = static_cast<std::uint32_t>(source + 1);
          std::size_t cursor = firstTab + 1;
          while (cursor < row.size())
@@ -327,10 +401,8 @@ std::vector<std::string> buildConsensusFromManifest(
             // exactly the former binary64 addition order, although source rows
             // now have independent state. Absent edges contribute nothing;
             // an emitted zero MI still increments its supporting-run count.
-            accumulated.sums[id] += value;
-            if (!std::isfinite(accumulated.sums[id]))
+            if (!accumulator.addEdge(source, id, value))
                reader.fail("MI sum overflow");
-            ++accumulated.counts[id]; // B <= INT_MAX; uint32_t cannot overflow.
             if (next == std::string::npos)
             {
                cursor = row.size();
@@ -345,40 +417,12 @@ std::vector<std::string> buildConsensusFromManifest(
       }
       if (reader.next(row))
          reader.fail("extra source row after the supplied hub list");
+      ++accumulator.completedSeeds;
       std::cout << "[CONSENSUS INPUT] completed_run=" << run + 1 << "/" << paths.size() << std::endl;
       // reader closes here, before the next raw graph is opened. No input is
       // reread and no candidate/mean graph is written between this pass and DPI.
    }
 
-   matrix.nmv.assign(geneCount, AdjacencyRow());
-   matrix.adjacencyRowsPresent.assign(geneCount, false);
-   p.consensusRuns = paths.size();
-   p.consensusUnionEdges = p.consensusCandidateEdges = 0;
-   for (std::size_t source = 0; source < sources.size(); ++source)
-   {
-      const int sourceId = sources[source];
-      ConsensusAccumulatorRow& accumulated = accumulators[source];
-      matrix.markAdjacencyRow(sourceId);
-      data.markerset[sourceId].isActive = true;
-      AdjacencyRow& selected = matrix.nmv[sourceId];
-      std::size_t retained = 0;
-      for (std::size_t target = 0; target < geneCount; ++target)
-      {
-         if (accumulated.counts[target] != 0)
-            ++p.consensusUnionEdges;
-         if (accumulated.counts[target] >= static_cast<std::uint32_t>(p.minRecurrence))
-            ++retained;
-      }
-      selected.reserve(retained);
-      for (std::size_t target = 0; target < geneCount; ++target)
-         if (accumulated.counts[target] >= static_cast<std::uint32_t>(p.minRecurrence))
-            selected.push_back(AdjacencyEdge(static_cast<int>(target),
-               accumulated.sums[target] / accumulated.counts[target]));
-      p.consensusCandidateEdges += retained;
-      // Empty requested sources stay marked and contribute to dynamic-DPI H.
-      // Release each dense row as its sparse K-selected row becomes available.
-      accumulated.release();
-   }
-   matrix.compactRows();
+   accumulator.finish(data, matrix, p);
    return paths;
 }

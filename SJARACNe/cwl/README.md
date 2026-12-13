@@ -8,26 +8,37 @@ resolves the scientific profile and selects a document by `--consensus-order`.
 | [`consensus_before_dpi.cwl`](consensus_before_dpi.cwl) | Resample and estimate MI -> consensus -> DPI | Default for `--engine cwl` |
 | [`dpi_before_consensus.cwl`](dpi_before_consensus.cwl) | Resample and estimate MI -> per-resample DPI -> consensus | Explicit `dpi-first` or `legacy` |
 
+For CUDA on Linux or WSL, build the optional executable with
+`make -C SJARACNe cuda` and use `sjaracne local --engine cwl --mi-backend cuda`
+with the usual input and output arguments. CUDA processes one resample
+at a time. For a direct `cwltool` run of `consensus_before_dpi.cwl`, set
+`mi_backend: cuda` in the job file and use serial scheduling. To select a
+GPU via `CUDA_VISIBLE_DEVICES`, pass
+`--preserve-environment CUDA_VISIBLE_DEVICES` to `cwltool`.
+
 `dpi-first` changes processing order only. The `legacy` profile also restores
 historical sampling, MI thresholds and probability consensus; see the
 [compatibility guide](../../docs/BACKWARD_COMPATIBILITY.md).
 
 ## Consensus before DPI
 
-```text
-prepare_inputs ---------+
-                        +-> resample_and_estimate_mi (one job per seed)
-create_resample_seeds --+      -> consensus_and_dpi
-```
-
 `prepare_inputs` validates IDs/options, normalizes staged line endings and records
-input/runtime fingerprints. Each resample depends on both preparation and its
-seed. `resample_and_estimate_mi` selects observations, estimates MI and applies
-the cutoff; `--raw-mi` disables per-resample DPI.
+input/runtime fingerprints. By default, `consensus_and_dpi` resamples and folds
+the retained MI scores on the CPU in seed order. The accumulator uses FP64 MI
+sums and support counts for CPU and CUDA scoring. Seed receipts and native logs
+remain available, and the `adjacencies` output is empty. Direct CWL callers can
+set `consensus_workers` to reserve multiple CPU workers.
 
-`consensus_and_dpi` checks successful resample receipts, then uses one C++ call
-to select edges with support >= K, average MI over supporting runs and prune the
-in-memory graph. Python annotates the final network using the full matrix.
+For file-backed execution, add `--write-raw-graphs` to the CLI or set
+`write_raw_graphs: true` in the CWL job. CWL scatters seeds to
+`resample_and_estimate_mi`, which applies the MI cutoff and writes each raw graph.
+`consensus_and_dpi` checks the seed receipts before reading those graphs. On
+Linux or WSL, add `-tmp "$HOME/sjaracne-scratch"` to place the work files under
+your chosen scratch parent. The CLI publishes final outputs to `-o`.
+
+Both storage modes keep edges with support >= K, average MI over supporting runs,
+and apply DPI to the consensus graph. Python annotates the final network using the
+full matrix.
 
 Direct callers supply resolved `scientific_options` with
 `consensus_order: consensus-first` and a matching `bootstrap_num`. Current profile
@@ -40,9 +51,10 @@ resolves omissions consistently with WDL; the shared adapter validates inputs.
 `consensus_before_dpi.cwl` accepts operational Boolean `verify_raw_hashes`,
 default `false`, separately from scientific settings. Use CLI
 `--verify-raw-hashes` or direct input `verify_raw_hashes: true` to compare current
-graph bytes with each producer's SHA-256 before consensus.
+graph bytes with each producer's SHA-256 before consensus. This also enables
+file-backed execution.
 
-Producers always compute hashes. With re-verification off, consensus checks
+Raw graph producers always compute hashes. With re-verification off, consensus checks
 ordered successful seeds and matching runtime/input/settings fingerprints, and
 records producer hashes without freshly checking graph bytes. Native format
 checks and input/runtime/settings/final-output hash checks still apply. This
@@ -88,3 +100,10 @@ shims called scripts no longer supplied. DPI-first uses
 Public input/output keys and native filenames are unchanged. `out_dir` is the
 historical key for an enhanced network **file**. Internal Python adapter
 subcommands remain `prepare`, `infer` and `consensus`.
+
+## Network QC
+
+Both CWL workflows run network QC by default after the final network is built.
+Use `--no-network-qc` with the CLI or set `network_qc: false` in direct CWL
+inputs to skip the report. See the [network QC guide](../../docs/network_qc.md)
+for report contents and methods.

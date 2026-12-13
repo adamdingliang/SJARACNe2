@@ -50,7 +50,8 @@ uv sync --locked
 uv run --locked --no-sync sjaracne local --help
 ```
 
-This creates `.venv`, installs Python dependencies and builds native programs.
+This creates `.venv`, installs Python dependencies, including Numba and Plotly
+for the default network QC report, and builds native programs.
 The distribution name remains `SJARACNe`; no manual Make step is needed.
 Missing build tools stop installation with setup instructions; see the
 [native installation guide](native_build_installation.md).

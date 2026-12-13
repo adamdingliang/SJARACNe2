@@ -10,7 +10,12 @@ DPI uses Href=479, slope=0.05, cap=0.30 and workflow offset=0.025:
 epsilon(H) = min(dpi_max, dpi_offset + dpi_slope * max(0, log2(H/dpi_href)))
 ```
 
-`--raw-mi` disables per-resample DPI and writes every matched source row in
+The workflow accumulates retained scores in memory on the CPU by default.
+CPU workers can reconstruct seeds concurrently, and the accumulator adds
+their results in numeric seed order. CUDA uses one GPU worker and the same
+CPU accumulator. Use `--write-raw-graphs` for file-backed replay.
+
+For file-backed inference, `--raw-mi` disables per-resample DPI and writes every matched source row in
 hub-file order, including empty rows, with 17-significant-digit MI.
 The consensus invocation reads a manifest of one raw-graph path per line, in
 seed order. Relative paths resolve against the manifest directory; entries are
@@ -30,11 +35,11 @@ rounding lost in historical six-digit MI cannot be recovered.
 ## Optional raw graph hash verification
 
 `--verify-raw-hashes` is an operational workflow CLI option, not a C++ flag.
-Its Boolean input `verify_raw_hashes` defaults to `false`, outside scientific
-settings. WDL/Sprocket supports either order; CWL supports consensus-first and
+It enables file-backed consensus and a verification pass. Its Boolean input
+`verify_raw_hashes` defaults to `false`. WDL/Sprocket supports either order. CWL supports consensus-first and
 rejects the option for DPI-first, including legacy.
 
-Producers always compute graph SHA-256 and save it in seed receipts. Consensus
+File-backed producers compute graph SHA-256 and save it in seed receipts. Consensus
 checks ordered successful seeds and matching runtime/input/settings fingerprints.
 By default it records producer hashes without recomputing graph hashes; enable
 the option for a separate sequential pass comparing current bytes with receipts.
@@ -57,7 +62,7 @@ input buffer. Sequential access avoids alternating small reads across resamples
 on mechanical disks and does not require SSD storage.
 
 Dense arrays hold a double-precision MI sum and uint32 support count for each
-requested source-target pair. Additions follow manifest order. An ordered edge
+requested source-target pair. Additions follow seed order in both modes. An ordered edge
 counts once per run; zero MI still counts as present. Support K is inclusive,
 and absent runs do not enter the mean denominator. After structural validation,
 retained edges enter the existing native Matrix directly. Each source's arrays
@@ -76,13 +81,9 @@ The default **8 GiB consensus request** is a scheduling reservation, not a peak
 estimate or hard limit. Large panels may need higher `--consensus-memory` and
 `--memory` budgets; see [workflow resources](../SJARACNe/wdl/README.md#resources-outputs-and-provenance).
 
-The design removes Python aggregation caches, adjacency staging copies and the
-candidate-graph write/read. Scatter still writes/localizes raw graphs, and
-full-precision MI uses more disk space than historical six-digit output.
-End-to-end time depends on the workload and storage.
-
-WDL/CWL schedule resamples independently. One final task runs native
-consensus/DPI, then Python adds gene symbols and correlation/regression statistics
+With in-memory accumulation one workflow task reconstructs seeds and runs
+consensus/DPI. With raw graphs enabled, WDL and CWL schedule resamples
+independently and aggregate them in a final task. Python adds gene symbols and correlation/regression statistics
 to the pruned graph using the full matrix. Consensus-first outputs preserve MI
 tokens; the older order keeps four-decimal formatting. See the
 [WDL](../SJARACNe/wdl/README.md) and [CWL](../SJARACNe/cwl/README.md) guides for

@@ -386,6 +386,36 @@ class TestNativeConsensus(unittest.TestCase):
                 self.assertNotEqual(self.invoke(base + flags).returncode, 0)
                 self.assertFalse(self.output.exists())
 
+    def test_parallel_collector_matches_ordered_raw_seed_replay(self):
+        fixture = Path(__file__).resolve().parent / 'fixtures' / 'rank_cache'
+        self.exp = fixture / 'tied_counts.exp'
+        self.hubs = self.annotation = fixture / 'tied_hubs.txt'
+        raw_dir = self.work / 'raw'
+        raw_dir.mkdir()
+        base = [NATIVE, '-i', str(self.exp), '-s', str(self.hubs), '-l', str(self.annotation),
+                '-N', '40', '-t', '0.05']
+        seeds = range(1, 6)
+        paths = [raw_dir / f'seed-{seed}.adj' for seed in seeds]
+        self.manifest.write_text(''.join(f'{path.relative_to(self.work)}\n' for path in paths))
+        for sampling in (['-u', '80%'], ['-r', '1']):
+            with self.subTest(sampling=sampling):
+                for seed, path in zip(seeds, paths):
+                    self.assert_success(base + sampling + ['--raw-mi', '-S', str(seed), '-o', str(path)])
+
+                for epsilon in ('1', '0.25'):
+                    self.assert_success(self.command(k=2, epsilon=epsilon))
+                    collected = self.work / f'{sampling[0][1]}-{epsilon}.adj'
+                    result = self.assert_success(base + sampling + [
+                        '--consensus-seed-count', str(len(seeds)), '--consensus-batch-size', '2',
+                        '--consensus-workers', '3', '--min-recurrence', '2',
+                        '-e', epsilon, '-o', str(collected),
+                    ])
+                    self.assertEqual(self.rows(collected), self.rows(self.output))
+                    events = [line for line in result.stdout.splitlines() if line.startswith('[BATCH] seed=')]
+                    self.assertEqual(events, [f'[BATCH] seed={seed}' for seed in seeds])
+                    self.assertEqual(result.stdout.count('[COLLECTOR] checkpoint='), 3)
+        self.assertFalse(list(self.work.glob('TF_run_*.adj')))
+
 
 if __name__ == '__main__':
     unittest.main()

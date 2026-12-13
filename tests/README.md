@@ -54,6 +54,7 @@ prevent a successful result. Logs, versions and source/native hashes are retaine
 | Native consensus | Inclusive support, supporting-run mean MI, direction/zero MI, deterministic manifest order, one-file-at-a-time reading, malformed graphs, allocation failures and atomic output publication. |
 | Consensus and enhancement | K20 boundaries, duplicate handling, explicit smaller K and probability selection, missing/empty inputs, symbols and valid statistics. |
 | Workflow plumbing | Option forwarding, literal argv, line-ending copies, runtime/input/settings provenance, default and opt-in raw-graph hash verification. |
+| Network QC | Default reports and explicit opt-out in WDL and CWL, exact centrality, and HTML and TSV output checks. |
 | Utilities | CWL array types/order and isolated Bats fixtures with byte-exact output checks. |
 | Packaging | Package-data contracts, fresh archives/wheels/editable installs, correct build failures and installed runtime assets. |
 | uv deployment | Disposable editable/non-editable installations, warmed-cache offline reuse, native/configuration refresh and missing-tool errors. |
@@ -73,6 +74,10 @@ Direct discovery can skip unavailable native programs. Set
 `SJARACNE_TEST_EXE` or `SJARACNE_APMI_NULL_EXE` paths always fail. The complete
 runner pins both executables and the installed runtime to this checkout;
 `PYTHONPATH` alone does not control imports in CWL subprocesses.
+
+To include the optional native CUDA tests in regression, build
+`make -C SJARACNe cuda` and set `SJARACNE_TEST_CUDA_EXE` to the absolute
+path of `SJARACNe/bin/sjaracne-cuda.exe` on a CUDA host.
 
 After building the native binary and installing this checkout, dynamic-DPI
 checks can also be run directly:

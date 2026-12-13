@@ -39,7 +39,8 @@ def header(text, name):
 
 def normalized_parameters(path):
     return "\n".join(PATH_HEADER.sub(r"\1<localized-path>", line)
-                     for line in path.read_text(encoding="utf-8").splitlines())
+                     for line in path.read_text(encoding="utf-8").splitlines()
+                     if not line.startswith(">  Consensus input manifest "))
 
 
 def sha256(path):
@@ -137,30 +138,22 @@ class TestDefaultWorkflow(unittest.TestCase):
                     self.assertEqual(options["dpi_offset"], 0.025)
                     self.assertEqual(options["min_recurrence"], 20)
                     self.assertIsNone(options["p_value_consensus"])
-                    adjacencies = [Path(value) for value in outputs["SJARACNe.adjacencies"]]
+                    self.assertIs(manifest["in_memory_consensus"], True)
+                    self.assertEqual(manifest["consensus_workers"], 2)
+                    self.assertEqual(outputs["SJARACNe.adjacencies"], [])
+                    self.assertFalse(list(Path(manifest["engine_output_dir"]).rglob("TF_run_*.adj")))
                     records = [Path(value) for value in outputs["SJARACNe.run_provenance"]]
-                    self.assertEqual([path.name for path in adjacencies],
-                                     ["TF_run_%03d.adj" % seed for seed in range(1, 21)])
                     self.assertEqual(len(records), 20)
-                    for seed, (adjacency, record) in enumerate(zip(adjacencies, records), 1):
-                        text = adjacency.read_text(encoding="utf-8")
+                    for seed, record in enumerate(records, 1):
                         provenance = json.loads(record.read_text(encoding="utf-8"))
                         argv = provenance["argv"]
                         self.assertEqual(provenance["seed"], seed)
-                        self.assertEqual(provenance["adjacency_sha256"], sha256(adjacency))
-                        self.assertEqual(argv[argv.index("-S") + 1], str(seed))
+                        self.assertNotIn("adjacency_sha256", provenance)
+                        self.assertGreaterEqual(provenance["collected_edges"], 0)
                         self.assertEqual(argv[argv.index("-M") + 1], "pchip")
                         self.assertEqual(argv[argv.index("-u") + 1], "80%")
-                        self.assertIn("--raw-mi", argv)
-                        self.assertNotIn("--dynamic-dpi", argv)
-                        self.assertNotIn("-e", argv)
+                        self.assertNotIn("--raw-mi", argv)
                         self.assertNotIn("-r", argv)
-                        self.assertEqual(header(text, "MI threshold method"), "experimental PCHIP empirical cutoff")
-                        self.assertEqual(float(header(text, "MI P-value")), probability)
-                        self.assertEqual(header(text, "AP-MI actual m"), "80")
-                        self.assertEqual(header(text, "DPI mode"), "disabled-raw-mi")
-                        self.assertEqual(header(text, "Raw MI source rows H"), "3")
-                        self.assertEqual(header(text, "MI output precision"), "17")
                     metadata = (output / "bootstrap_info_.txt").read_text(encoding="utf-8")
                     self.assertIn("Consensus selection: minimum recurrence before DPI\n", metadata)
                     parameters_text = (output / "parameter_info_.txt").read_text(encoding="utf-8")
@@ -215,23 +208,26 @@ class TestDefaultWorkflow(unittest.TestCase):
             self.assertIn("mu:", metadata)
             self.assertIn("sigma:", metadata)
 
-    def test_optional_raw_hash_verification_preserves_real_workflow_outputs(self):
+    def test_raw_graph_opt_in_matches_default_in_memory_consensus(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             fixture = root / "inputs"
             fixture.mkdir()
             expression, hubs = write_multihub_dpi_inputs(fixture)
             baseline_options = baseline_files = baseline_parameters = None
+            modes = (("default", ()), ("raw", ("--write-raw-graphs",)),
+                     ("verified", ("--verify-raw-hashes",)))
             for engine in ("sprocket", "cwl"):
-                for verify in (False, True):
-                    with self.subTest(engine=engine, verify_raw_hashes=verify):
-                        options = ["--network-type", "TF", "-k", "2"]
-                        if verify:
-                            options.append("--verify-raw-hashes")
+                for mode, flags in modes:
+                    with self.subTest(engine=engine, mode=mode):
+                        verify = mode == "verified"
+                        collect = mode == "default"
+                        options = ["--network-type", "TF", "-k", "2", *flags]
                         output, manifest, outputs = self.successful_run(
-                            root / (engine + ("_verified" if verify else "_default")),
+                            root / (engine + "_" + mode),
                             expression, hubs, *options, engine=engine, bootstrap_num=3)
                         self.assertIs(manifest["verify_raw_hashes"], verify)
+                        self.assertIs(manifest["in_memory_consensus"], collect)
                         self.assertNotIn("verify_raw_hashes", manifest["scientific_options"])
                         if engine == "sprocket":
                             receipt_path = Path(outputs["SJARACNe.consensus_provenance"])
@@ -247,11 +243,14 @@ class TestDefaultWorkflow(unittest.TestCase):
                         receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
                         self.assertEqual(receipt["raw_hash_verification"], {
                             "requested": verify, "performed": verify,
-                            "method": "sha256" if verify else "not-reverified"})
-                        self.assertEqual(len(receipt["adjacencies"]), 3)
-                        self.assertEqual([item["seed"] for item in receipt["adjacencies"]], [1, 2, 3])
-                        for item in receipt["adjacencies"]:
-                            self.assertIs(item["content_verified"], verify)
+                            "method": "not-applicable" if collect else ("sha256" if verify else "not-reverified")})
+                        if collect:
+                            self.assertEqual(receipt["adjacencies"], [])
+                            self.assertEqual([item["seed"] for item in receipt["collected_resamples"]], [1, 2, 3])
+                        else:
+                            self.assertEqual([item["seed"] for item in receipt["adjacencies"]], [1, 2, 3])
+                            for item in receipt["adjacencies"]:
+                                self.assertIs(item["content_verified"], verify)
                         self.assertEqual(receipt["parameters"], manifest["scientific_options"])
                         files = tuple((output / name).read_bytes() for name in FINAL_FILES[:3])
                         parameters = normalized_parameters(output / "parameter_info_.txt")
@@ -279,7 +278,9 @@ class TestDefaultWorkflow(unittest.TestCase):
                     self.assertEqual(manifest["scientific_options"], other["scientific_options"])
                     engine_outputs = json.loads((cwl / "engine.stdout.log").read_text(encoding="utf-8"))
                     engine_root = Path(other["engine_output_dir"]).resolve()
-                    for key in ("adjacencies", "run_provenance", "native_stdout", "native_stderr"):
+                    self.assertEqual(outputs["SJARACNe.adjacencies"], [])
+                    self.assertEqual(engine_outputs["adjacencies"], [])
+                    for key in ("run_provenance", "native_stdout", "native_stderr"):
                         self.assertEqual(len(engine_outputs[key]), 3)
                         for artifact in engine_outputs[key]:
                             location = artifact.get("path") or artifact["location"]
@@ -302,6 +303,71 @@ class TestDefaultWorkflow(unittest.TestCase):
                         self.assertEqual(float(header(text, "DPI epsilon binary64")), offset)
                         self.assertEqual(header(text, "Consensus input runs B"), "3")
                         self.assertEqual(header(text, "Consensus minimum recurrence K"), "2")
+
+    def test_network_qc_publishes_equivalent_reports_by_default_in_both_engines(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            expression, hubs = write_multihub_dpi_inputs(root)
+            options = ("--network-type", "TF", "-k", "1")
+            baseline, baseline_manifest, _ = self.successful_run(
+                root / "without QC", expression, hubs, *options, "--no-network-qc", bootstrap_num=2)
+            self.assertIs(baseline_manifest["network_qc"], False)
+            qc_files = {
+                "network_qc_html": "network_qc.html",
+                "network_qc_summary": "network_qc_summary.tsv",
+                "network_qc_drivers": "network_qc_drivers.tsv",
+            }
+            for key, filename in qc_files.items():
+                self.assertNotIn(key, baseline_manifest["published_outputs"])
+                self.assertFalse((baseline / filename).exists())
+
+            symbols = dict(line.split("\t", 2)[:2]
+                           for line in expression.read_text(encoding="utf-8").splitlines()[1:])
+            wdl_metrics = None
+            for engine, order in (("sprocket", "consensus-first"),
+                                  ("cwl", "consensus-first"), ("cwl", "dpi-first")):
+                with self.subTest(engine=engine, order=order):
+                    output, manifest, _ = self.successful_run(
+                        root / f"{engine} {order}", expression, hubs, *options,
+                        "--consensus-order", order, engine=engine, bootstrap_num=2)
+                    self.assertIs(manifest["network_qc"], True)
+                    html = (output / qc_files["network_qc_html"]).read_text(encoding="utf-8")
+                    self.assertIn('<tbody><tr><th scope="row">Network type</th><td>TF</td>', html)
+                    for key, filename in qc_files.items():
+                        report = output / filename
+                        self.assertTrue(report.is_file(), filename)
+                        self.assertEqual(manifest["published_outputs"][key]["sha256"], sha256(report))
+                    with (output / qc_files["network_qc_summary"]).open(encoding="utf-8") as handle:
+                        summary = {row["metric"]: row["value"]
+                                   for row in csv.DictReader(handle, delimiter="\t")}
+                    network = output / "consensus_network_3col_.txt"
+                    with network.open(encoding="utf-8") as handle:
+                        edges = list(csv.DictReader(handle, delimiter="\t"))
+                    self.assertEqual(int(summary["edges"]), len(edges))
+                    with (output / qc_files["network_qc_drivers"]).open(encoding="utf-8") as handle:
+                        drivers = list(csv.DictReader(handle, delimiter="\t"))
+                    self.assertEqual(len(drivers), len(hubs.read_bytes().splitlines()))
+                    for driver in drivers:
+                        identifier = driver["driver"]
+                        self.assertEqual(driver["geneSymbol"], symbols[identifier])
+                        incoming = sum(edge["target"] == identifier for edge in edges)
+                        outgoing = sum(edge["source"] == identifier for edge in edges)
+                        self.assertEqual(int(driver["incoming_edges"]), incoming)
+                        self.assertEqual(int(driver["target_count"]), outgoing)
+                        self.assertEqual(int(driver["total_edges"]), incoming + outgoing)
+                    self.assertEqual(int(summary["requested_drivers"]), len(hubs.read_bytes().splitlines()))
+                    self.assertEqual(int(summary["nodes"]) + int(summary["isolated_nodes"]),
+                                     len(expression.read_bytes().splitlines()) - 1)
+                    if order == "consensus-first":
+                        self.assertEqual(manifest["scientific_options"], baseline_manifest["scientific_options"])
+                        for name in FINAL_FILES[:3]:
+                            self.assertEqual((baseline / name).read_bytes(), (output / name).read_bytes())
+                        metrics = tuple((output / qc_files[key]).read_bytes()
+                                        for key in ("network_qc_summary", "network_qc_drivers"))
+                        if wdl_metrics is None:
+                            wdl_metrics = metrics
+                        else:
+                            self.assertEqual(metrics, wdl_metrics)
 
     def test_missing_network_type_and_legacy_conflicts_fail_before_outputs(self):
         with tempfile.TemporaryDirectory() as temporary:

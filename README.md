@@ -15,7 +15,7 @@ from gene expression data. It builds transcription factor (TF) and signaling
 [Inputs](#inputs) · [Configuration](#configuration) ·
 [Outputs](#outputs) · [Documentation](#documentation) · [Citation](#citation)
 
-> Install [SJARACNe2 v0.4.0](https://github.com/adamdingliang/SJARACNe2/releases/tag/v0.4.0) from the tagged source below.
+> [SJARACNe2 v0.5.0](https://github.com/adamdingliang/SJARACNe2/releases/tag/v0.5.0) supports [CUDA inference](#build-with-cuda) on Linux and WSL.
 
 ## Features
 
@@ -66,7 +66,7 @@ manager. Install Sprocket separately as described above.
 The committed `uv.lock` pins dependencies. In a Linux or WSL terminal:
 
 ```bash
-git clone --branch v0.4.0 --depth 1 https://github.com/adamdingliang/SJARACNe2.git
+git clone --branch v0.5.0 --depth 1 https://github.com/adamdingliang/SJARACNe2.git
 cd SJARACNe2
 
 uv sync --locked --python 3.11
@@ -76,10 +76,29 @@ sprocket --version
 sjaracne local --help
 ```
 
-`uv sync` installs Python dependencies and builds the native executables.
+`uv sync` installs Python dependencies and builds the native CPU executables.
 Install Sprocket separately and make it available on `PATH`. See the
 [environment guide](docs/uv.md) for other Python versions and pip installation,
 or [native installation](docs/native_build_installation.md) for build checks.
+
+### Build with CUDA
+
+On Linux or WSL with a supported NVIDIA GPU, build the CUDA executable after
+installing from source. Install the NVIDIA driver and add the CUDA Toolkit's
+`nvcc` to `PATH`.
+
+Look up your GPU's compute capability and remove the decimal point to get
+`CUDA_ARCH`. For example, compute capability `8.6` becomes `86`.
+[NVIDIA GPU compute capability table](https://developer.nvidia.com/cuda/gpus)
+
+```bash
+CUDA_ARCH=86  # Replace with your GPU's target
+make -C SJARACNe cuda CUDA_ARCH="$CUDA_ARCH"
+SJARACNe/bin/sjaracne-cuda.exe --cuda-check
+```
+
+See the [CUDA workflow guide](SJARACNe/wdl/README.md#cuda-inference) for toolkit
+requirements and workflow settings.
 
 ## Quick start
 
@@ -181,6 +200,7 @@ copies without modifying the original files.
 | Operation order | MI resampling → consensus → DPI |
 | DPI pruning | Dynamic; Href=479, slope=0.05, offset=0.025, cap=0.30 |
 | Consensus | K=20 distinct resamples; mean MI over supporting runs |
+| Network QC | HTML report and two metric tables after reconstruction |
 | Local scheduling | Four task slots; 16 GiB memory budget |
 
 See [default parameter values](SJARACNe/wdl/README.md#default-parameter-values)
@@ -206,9 +226,12 @@ sjaracne local --network-type TF -pb 0.002 --fixed-dpi \
 | `--dpi-offset VALUE` | Add a finite offset in `[0,1)` before the dynamic cap; default 0.025 for consensus-first, zero for DPI-first. Requires dynamic DPI. |
 | `--dpi-href`, `--dpi-slope`, `--dpi-max` | Adjust the dynamic tolerance schedule; incompatible with fixed DPI. Href remains 479 by default. |
 | `--consensus-order consensus-first` or `dpi-first` | Select operation order. Current defaults to consensus-first; legacy requires DPI-first. |
-| `--verify-raw-hashes` | Recompute every resample graph's SHA-256 before consensus and compare it with its producer receipt; default **off**. This is an operational check, not a scientific parameter. |
+| `--mi-backend cuda` | Use CUDA for MI scoring after the [CUDA build](#build-with-cuda). CPU is the default. Omit `--jobs` for a single GPU. |
+| `--no-network-qc` | Skip the final network QC report and metric tables. |
+| `--write-raw-graphs` | Retain per-seed graphs in workflow scratch. The current workflow otherwise accumulates scores in memory on the CPU. |
+| `--verify-raw-hashes` | Write raw graphs and verify their SHA-256 against producer receipts before consensus. |
 | `--jobs 8`, `--memory "32 GiB"` | Change the local Sprocket task and memory budgets; `--serial` uses one task slot. |
-| `-tmp PATH` | Choose a scratch parent; only a fresh child is used, without deleting existing contents. |
+| `-tmp PATH` | Choose a [scratch parent](SJARACNe/wdl/README.md#sprocket-scratch) while publishing final outputs to `-o`. |
 
 Run `sjaracne local --help` for all options. The [workflow guide](SJARACNe/wdl/README.md)
 covers tolerance formulas, verification options and task resources.
@@ -266,10 +289,32 @@ Final files are published directly in the chosen output directory:
 | `parameter_info_.txt` | Native reconstruction and consensus parameters. |
 | `sjaracne_run.json` | Resolved options, runtime fingerprints, engine output location and run state. |
 
-Per-resample adjacency files, task logs and provenance are retained in the
-engine directory recorded in `sjaracne_run.json`. Correlations and regressions
-use the full input matrix. The output regression p-value is **not** an MI or
-consensus-edge probability.
+Task logs and provenance are retained in the engine directory recorded in
+`sjaracne_run.json`. For consensus-first runs, use `--write-raw-graphs` to
+retain per-resample adjacency files. Correlations and regressions use the full
+input matrix. The output regression p-value is **not** an MI or consensus-edge
+probability.
+
+### Network QC
+
+WDL and CWL generate network QC by default. The final task writes
+`network_qc.html`, `network_qc_summary.tsv`, and `network_qc_drivers.tsv` in the
+output directory. The HTML opens offline. Use `--no-network-qc` to skip the task.
+
+Open the [MIBC372 SIG network QC report](https://adamdingliang.github.io/SJARACNe2/)
+in your browser. It shows the network reconstructed with SJARACNe2 v0.4.0
+from 372 TCGA-BLCA primary tumors staged T2–T4.
+
+Generate the same report for an existing network with `sjaracne qc`.
+
+```bash
+sjaracne qc --network consensus_network_3col_.txt --hubs hubs.txt --output-dir qc
+```
+
+Use the original hub list to retain zero-target drivers. Add
+`--expression expression.exp` for gene symbols and isolated-node counts.
+The [network QC guide](docs/network_qc.md) covers all standalone options and
+the betweenness calculation.
 
 ## Documentation
 
@@ -278,6 +323,7 @@ consensus-edge probability.
 | [Default parameters](SJARACNe/wdl/README.md#default-parameter-values) | Values, target coverage and calibration limits. |
 | [Workflow](SJARACNe/wdl/README.md) | WDL setup, inputs, resources and provenance. |
 | [Native consensus](docs/native_consensus_before_dpi.md) | Aggregation, memory and graph-hash verification. |
+| [Network QC](docs/network_qc.md) | HTML report sections and centrality calculation. |
 | [Backward compatibility](docs/BACKWARD_COMPATIBILITY.md) | Legacy profile, CWL and native options. |
 | [Regression](tests/README.md) | Dependencies and test commands. |
 | [Execution coverage](tests/README.md#execution-coverage) | Python/C++ coverage and Codecov. |
@@ -322,6 +368,9 @@ see the [coverage guide](tests/README.md#execution-coverage) for details.
 Propose changes through [pull requests](https://github.com/adamdingliang/SJARACNe2/pulls)
 against `develop`. Include the revision, command, engine version, input
 dimensions and relevant logs. Remove sensitive data before sharing reports.
+
+Maintainers merge release candidates into `master` and tag the commit that
+passes regression checks on `master`.
 
 ## Citation
 

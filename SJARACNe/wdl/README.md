@@ -1,7 +1,7 @@
 # SJARACNe2 WDL 1.3 / Sprocket workflow
 
 The default local engine is **Sprocket 0.32.0** with WDL 1.3. It prepares inputs,
-scatters seeded MI reconstructions, then runs native consensus/DPI and annotates
+runs seeded MI reconstructions, then applies consensus/DPI and annotates
 the final graph. The `sjaracne` command and `SJARACNe/` source paths are retained.
 
 ## Local use
@@ -47,6 +47,7 @@ supporting-run mean MI and one final DPI pass. These are workflow defaults;
 | DPI | Dynamic epsilon, Href=479, slope=0.05, cap=0.30, additive offset=0.025 |
 | Consensus | Edge present in at least 20 distinct resampled networks |
 | Raw-graph hash re-verification | Off; operational option `--verify-raw-hashes` |
+| Network QC | On after the final network is built |
 
 ### Recurrence cutoff
 
@@ -142,6 +143,7 @@ remains `SJARACNe`, preserving `SJARACNe.*` input/output keys; its display name 
 | `prepare_inputs` | Validate matrix/hub IDs and options, normalize line endings and record input/runtime hashes. |
 | `resample_and_estimate_mi` | Resample by seed, estimate MI and apply the cutoff. Consensus-first emits raw MI; DPI-first prunes each graph here. |
 | `build_consensus_network` | Check resample receipts, combine edges and annotate the final graph. Consensus-first performs K-support selection, supporting-run mean MI and DPI in C++; DPI-first combines pruned graphs in Python. |
+| `report_network_qc` | Generate the HTML report and metric tables from the final graph, validated expression input and requested hubs. |
 
 Example inputs for a six-resample functional check:
 
@@ -177,9 +179,10 @@ Optional scientific inputs include `sampling_method`, `subsample_spec`, `depth`,
 `consensus_order`. Replacement and unique-sampling inputs cannot be combined.
 `aracne_config_dir` selects a configuration directory.
 
-The operational input `SJARACNe.verify_raw_hashes` defaults to `false`. To add
-fresh graph-byte verification to either order, including legacy, add this entry
-to the input JSON:
+The current consensus-first workflow accumulates retained scores on the CPU
+in seed order. Set `SJARACNe.write_raw_graphs: true` to retain raw graph files.
+DPI-first and legacy runs continue to use files. To retain and verify the
+raw graphs, set:
 
 ```json
 {
@@ -196,13 +199,84 @@ The local backend runs trusted tasks directly on the host, without container
 isolation. CLI defaults are four task slots (`--jobs`) and a 16-GiB scheduling
 budget (`--memory`); `--serial` uses one slot. Task requests are 2 GiB for
 preparation, 4 GiB per reconstruction and 8 GiB for consensus, adjustable with
-`--prepare-memory`, `--inference-memory` and `--consensus-memory`. Requests are
-scheduling reservations, not measured peaks or hard limits.
+`--prepare-memory`, `--inference-memory` and `--consensus-memory`. For
+in-memory CPU runs the CLI uses up to `--jobs` reconstruction workers as
+the memory budget permits. The combined task reserves at least the consensus
+request and the sum of the active workers' inference requests. With a custom
+backend configuration the CLI uses one collector worker. Direct WDL jobs
+can set `SJARACNe.consensus_workers` and size `SJARACNe.consensus_memory`
+for both inference and the tally.
 
 The direct-WDL configuration uses two CPUs/two scatter slots and 16 GiB.
-`--sprocket-config` selects a trusted custom backend configuration, which owns
-concurrency and the overall budget; do not combine it with `--jobs` or `--serial`.
-Per-task memory requests still enter WDL.
+
+### Sprocket scratch
+
+Add `--write-raw-graphs -tmp "$HOME/sjaracne-scratch"` to `sjaracne local`
+in Bash on Linux or WSL to retain raw graphs on that filesystem. The
+`-tmp` path also selects scratch for in-memory runs. Sprocket creates a
+fresh child for each run and retains its work files. The `-o` directory
+receives the published network and reports. Find the scratch child in
+`engine_output_dir` in `sjaracne_run.json`.
+
+On Windows, open Ubuntu from PowerShell with `wsl.exe -d Ubuntu` and run
+the Linux command there. In WSL, keep scratch under the Linux home directory
+for faster file I/O. Use a mounted path such as `/mnt/c/Users/your-name/results`
+for `-o` if the final files should be on the Windows drive.
+[Microsoft WSL storage guidance](https://learn.microsoft.com/en-us/windows/wsl/filesystems#file-storage-and-performance-across-file-systems)
+
+### CUDA inference
+
+Build in Linux or WSL with an NVIDIA driver and `nvcc` on `PATH`.
+The Make target defaults to `CUDA_ARCH=86` for the RTX 3060. Override it
+with `80` for A100, `90` for H100 or H200, `100` for B200, or `120` for
+the RTX 5070 Laptop GPU. Blackwell targets require CUDA Toolkit 12.8 or later.
+Run `SJARACNe/bin/sjaracne-cuda.exe --cuda-check` before starting the workflow.
+End-to-end workflows were validated on WSL2 with the RTX 3060 and RTX 5070
+Laptop GPU. Kernel compilation was checked for A100, H100, H200 and B200.
+[CUDA architectures](https://developer.nvidia.com/cuda/gpus) · [CUDA 12.8 release notes](https://docs.nvidia.com/cuda/archive/12.8.0/cuda-toolkit-release-notes/)
+
+For CUDA, build the optional executable with `make -C SJARACNe cuda` and
+set `SJARACNe.mi_backend` to `cuda` in the WDL job inputs. Use a local
+backend configuration with `[run.workflow.scatter]` set to
+`concurrency = 1` for a single GPU. The CLI generates this setting
+automatically for `--mi-backend cuda` on the trusted local backend.
+In-memory runs keep one CUDA process across all seeds. With
+`--write-raw-graphs`, CUDA tasks default to ten sequential seeds per
+process and each seed writes its own graph and provenance. Use
+`--cuda-seeds-per-task` or `SJARACNe.cuda_seeds_per_task` to change the
+file-backed batch size or the interval for recording batch completion in memory.
+
+CUDA uses eight lanes per pair, FP32 MI scoring and FP64 partition
+decisions. Small scoring differences can change cutoff or DPI decisions.
+Local CWL supports both modes with `--engine cwl` and the current profile.
+
+These WSL2 TF benchmarks used 100 resamples, K20, consensus-first DPI
+and network QC. File-backed CPU ran four concurrent single-threaded tasks. File-backed
+CUDA ran ten seeds per task on one RTX 3060.
+
+| Dataset | CPU | File-backed CUDA | Speedup | CPU-only / CUDA-only edges |
+| --- | ---: | ---: | ---: | ---: |
+| BRCA100 | 27m 02s | 9m 11s | 2.95× | 1 / 0 |
+| TCGA-LUAD | 1h 29m 13s | 46m 04s | 1.94× | 2 / 4 |
+| TCGA-BLCA | 1h 13m 23s | 39m 44s | 1.85× | 3 / 3 |
+
+Moving the file-backed TCGA-LUAD run's [Sprocket scratch](#sprocket-scratch)
+from `/mnt/c` to WSL ext4 reduced wall time from 46m 04s to 34m 20s
+(1.34× faster). The estimated resampling span fell from 33m 02s to 23m 40s.
+Both final network files were byte-identical, and all 100 raw graphs matched
+after excluding their two path headers.
+[Scratch benchmark](https://github.com/adamdingliang/SJARACNe2/issues/35)
+
+The TCGA-LUAD in-memory run took 25m 06s and produced byte-identical final
+networks compared with file-backed CUDA. Peak process RSS was 1.48 GiB
+for the collector and 0.90 GiB for the file-backed run.
+[Collector validation](https://github.com/adamdingliang/SJARACNe2/issues/34) · [AP-MI kernel experiments](../../tools/apmi_cuda/README.md)
+
+The 100-resample TCGA BLCA406 in-memory workflow took 18m 08s on the RTX 3060
+desktop and 8m 15.7s on the RTX 5070 laptop. Both final network files were
+byte-identical across the two runs.
+
+### Published outputs
 
 The CLI publishes four network/metadata files and `sjaracne_run.json` with resolved
 options and engine paths. It refuses nonempty output directories. Logs, engine
@@ -217,16 +291,16 @@ Direct outputs include `out_dir` (the enhanced network **file**),
 `outputs.json` for their paths. See the [output formats](../../README.md#outputs).
 
 Preparation records runtime, native, configuration and normalized input hashes.
-Each seed records its settings and graph SHA-256. Consensus always checks ordered
-successful seeds and matching fingerprints; by default it records producer
-hashes without rereading graphs to recompute them. `--verify-raw-hashes` enables
-that extra comparison. Input/settings/runtime and final-output checks remain in
-place, as do native format checks. The receipt records the verification policy.
+In-memory runs publish an empty `adjacencies` list and record the seed
+receipts and completed batch boundaries in `consensus_provenance`.
+The tally lives for the duration of the task. A failed attempt restarts at seed 1.
+File-backed runs record each graph's producer SHA-256. `--verify-raw-hashes`
+also recomputes those hashes before consensus. Both modes check seed order,
+input/settings/runtime fingerprints and final-output hashes.
 See [hash verification](../../docs/native_consensus_before_dpi.md#optional-raw-graph-hash-verification).
 
-Consensus-first passes existing graph paths directly to C++, without aggregation
-caches, adjacency staging copies or an intermediate candidate graph. Scatter
-still writes/localizes raw graphs. Empty graphs count as resamples. Enhancement
+File-backed consensus-first passes the graph paths directly to the native
+accumulator. Empty graphs count as resamples in both modes. Enhancement
 uses the full original expression matrix; its regression p-value is not an MI or
 consensus-edge probability. Publication checks final provenance and all four
 output hashes. Input transformation, filtering and hub reordering are not added;
@@ -251,3 +325,11 @@ The [default-profile report](../../docs/default_profiles_validation.md) and
 [initial parity report](../../docs/wdl13_parity.md) are historical snapshots.
 The local configuration disables call caching and retries. Production scheduler,
 cloud, container and recovery behavior require separate validation.
+
+## Network QC
+
+Network QC runs after the final network is built. Use `--no-network-qc` with
+the CLI or set `"SJARACNe.network_qc": false` in direct WDL inputs to skip it.
+When enabled, the workflow returns `network_qc_html`, `network_qc_summary`, and
+`network_qc_drivers`. See the [network QC guide](../../docs/network_qc.md) for
+report contents and methods.

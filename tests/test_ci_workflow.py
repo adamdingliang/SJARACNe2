@@ -55,6 +55,7 @@ class TestCIWorkflow(unittest.TestCase):
         install = next(step for step in job['steps']
                        if step.get('name') == 'Install locked regression environment and this checkout')
         self.assertIn("uv sync --locked --python '${{ matrix.python-version }}' --group regression --extra cwl", install['run'])
+        self.assertNotIn('--extra qc', install['run'])
         self.assertNotIn('make -C SJARACNe', install['run'])
         system = next(step for step in job['steps']
                       if step.get('name') == 'Install system prerequisites')
