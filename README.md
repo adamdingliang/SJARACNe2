@@ -369,6 +369,9 @@ Propose changes through [pull requests](https://github.com/adamdingliang/SJARACN
 against `develop`. Include the revision, command, engine version, input
 dimensions and relevant logs. Remove sensitive data before sharing reports.
 
+Maintainers merge release candidates into `master` and tag the commit that
+passes regression checks on `master`.
+
 ## Citation
 
 Khatamian A, Paull EO, Califano A, Yu J.
