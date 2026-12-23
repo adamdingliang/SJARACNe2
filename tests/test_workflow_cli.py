@@ -128,7 +128,7 @@ class TestWorkflowCli(unittest.TestCase):
         job = self.read_job()
         for key, value in {"profile": "current", "network_type": "TF", "apmi_null_model": "pchip",
                            "p_value_bootstrap": 0.001, "dynamic_dpi": True,
-                           "subsample_spec": "80%", "min_recurrence": 20}.items():
+                           "subsample_spec": "80%", "min_recurrence": 15, "dpi_offset": 0.05}.items():
             self.assertEqual(job["SJARACNe." + key], value)
         self.assertEqual(job["SJARACNe.exp_file"], str(self.expression))
         self.assertIs(job["SJARACNe.write_raw_graphs"], False)
@@ -371,10 +371,10 @@ class TestWorkflowCli(unittest.TestCase):
         self.assertEqual(self.read_job()["SJARACNe.min_recurrence"], 6)
         self.assertEqual(self.read_job()["SJARACNe.bootstrap_num"], 6)
 
-    def test_default_k20_rejects_fewer_resamples_before_launch(self):
+    def test_default_tf_k15_rejects_fewer_resamples_before_launch(self):
         with mock.patch.object(CLI, "run_shell_command_call") as launch:
             with self.assertRaises(SystemExit):
-                CLI.main(self.base + ["-n", "19"])
+                CLI.main(self.base + ["-n", "14"])
         launch.assert_not_called()
         self.assertFalse(self.output.exists())
 

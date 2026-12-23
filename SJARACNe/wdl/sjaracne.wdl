@@ -1,10 +1,10 @@
 version 1.3
 
 # Reconstruct a regulatory network from independently resampled MI estimates.
-# Current default: 100 seeded 80% resamples -> significant MI edges -> inclusive
-# K20 consensus -> supporting-run mean MI -> one final DPI pass. The dynamic
-# tolerance adds 0.025 before the cap. Explicit dpi-first and legacy settings
-# instead prune each resample before building consensus; see the task comments.
+# Current workflow uses 100 seeded 80% resamples, inclusive support K,
+# supporting-run mean MI and one final DPI pass. Data and network type
+# select the default probability, K and DPI offset. Explicit dpi-first
+# and legacy settings prune each resample before building consensus.
 #
 # WDL schedules tasks and their dependencies. The compiled executable performs
 # MI estimation and default consensus/DPI; the shared Python adapter validates
@@ -16,6 +16,7 @@ version 1.3
 # the selected profile and rejects incompatible combinations.
 struct WorkflowOptions {
     String profile
+    String? data_type
     String? network_type
     String? sampling_method
     Int bootstrap_num
@@ -47,8 +48,10 @@ workflow SJARACNe {
         # "legacy" selects historical settings in the current executable,
         # not an old executable or a different execution engine.
         String profile = "current"
-        # Current profile requires TF/SIG to choose its default null probability;
-        # the supplied probe_file, not this label, determines the actual sources.
+        # Omit for bulk. Use metacell for previously aggregated observations.
+        String? data_type
+        # The current profile requires TF/SIG together with the data type to
+        # resolve defaults. The supplied probe_file determines the actual sources.
         String? network_type
 
         # Profile defaults: current=80% without replacement; legacy=N draws with
@@ -60,13 +63,12 @@ workflow SJARACNe {
         # The frozen PCHIP model requires the AP-MI Npar limit to remain 40.
         Int depth = 40
 
-        # Null-tail probability, not biological FDR: current TF=0.001,
-        # SIG=0.0005; legacy=1e-7. Explicit supported values override defaults.
+        # Explicit null-tail probabilities override the data and network defaults.
         Float? p_value_bootstrap
         String? apmi_null_model
 
-        # Mutually exclusive: current defaults to K=20 distinct-network support
-        # (inclusive), whereas legacy uses the historical pc=1e-5 calculation.
+        # Minimum support comes from the selected data type and network type.
+        # Legacy uses the historical pc=1e-5 calculation.
         Int? min_recurrence
         Float? p_value_consensus
 
@@ -78,7 +80,7 @@ workflow SJARACNe {
         Int? dpi_href
         Float? dpi_slope
         Float? dpi_max
-        # Added before the cap; consensus-first defaults to 0.025, dpi-first to zero.
+        # Added before the cap. DPI-first defaults to zero.
         Float? dpi_offset
         # Omitted current order is consensus-first; legacy requires dpi-first.
         String? consensus_order
@@ -107,6 +109,7 @@ workflow SJARACNe {
     # Preserve omissions so direct WDL requests and the CLI share one resolver.
     WorkflowOptions options = WorkflowOptions {
         profile: profile,
+        data_type: data_type,
         network_type: network_type,
         sampling_method: sampling_method,
         bootstrap_num: bootstrap_num,
@@ -235,7 +238,7 @@ workflow SJARACNe {
 
     meta {
         name: "Reconstruct a regulatory network"
-        description: "Prepare inputs, resample and estimate MI, then build the consensus network. Current defaults perform K20/supporting-run mean MI before DPI; explicit dpi-first and legacy profiles prune each resample before consensus."
+        description: "Prepare inputs, estimate MI and build the consensus network. The current workflow averages MI across supporting runs before DPI. Explicit dpi-first and legacy profiles prune each resample before consensus."
     }
 }
 

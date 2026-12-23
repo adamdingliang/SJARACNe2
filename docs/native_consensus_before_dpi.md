@@ -2,9 +2,10 @@
 
 ## Process and interface
 
-The current workflow uses 100 seeded 80% resamples, PCHIP cutoffs, inclusive K20
-recurrence, supporting-run arithmetic mean MI and one final DPI pass. Dynamic
-DPI uses Href=479, slope=0.05, cap=0.30 and workflow offset=0.025:
+The current workflow uses 100 seeded 80% resamples, PCHIP cutoffs, inclusive
+recurrence, supporting-run arithmetic mean MI and one final DPI pass. The
+[workflow profile](../README.md#current-workflow-defaults) selects K and the
+dynamic DPI offset. All profiles using dynamic DPI share Href=479, slope=0.05 and cap=0.30.
 
 ```text
 epsilon(H) = min(dpi_max, dpi_offset + dpi_slope * max(0, log2(H/dpi_href)))
@@ -23,9 +24,9 @@ literal paths, not shell expressions:
 
 ```bash
 sjaracne.exe -i expression.exp -s hubs.txt -l hubs.txt \
-  --consensus-inputs raw-inputs.txt --min-recurrence 20 \
+  --consensus-inputs raw-inputs.txt --min-recurrence 15 \
   --dynamic-dpi --dpi-href 479 --dpi-slope 0.05 \
-  --dpi-offset 0.025 --dpi-max 0.30 -o consensus.adj
+  --dpi-offset 0.05 --dpi-max 0.30 -o consensus.adj
 ```
 
 Inputs must use the complete row layout emitted by `--raw-mi`. Older graphs
@@ -96,8 +97,8 @@ non-self targets with finite, nonnegative MI. Missing, extra or reordered rows
 are errors. Seed order fixes floating-point addition order; workflow receipt and
 hash policy checks are described above.
 
-Native offset defaults to zero; the current consensus-first workflow supplies
-0.025, and explicit DPI-first defaults to zero. Dynamic tuning conflicts with
+The native offset and explicit DPI-first offset default to zero. Consensus-first
+bulk workflows supply 0.05 for both TF and SIG. Dynamic tuning conflicts with
 fixed DPI. Legacy retains full-size replacement sampling, affine MI, strict
 per-run DPI and probability consensus; see the
 [compatibility guide](BACKWARD_COMPATIBILITY.md).

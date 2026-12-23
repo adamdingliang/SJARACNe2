@@ -47,7 +47,7 @@ prevent a successful result. Logs, versions and source/native hashes are retaine
 | Coverage | What is checked |
 | --- | --- |
 | Scientific compatibility | Tiny expression/hub fixtures, sampling, MI conversion, DPI, explicit K6 and historical answerkeys. |
-| Current defaults | Real Sprocket TF/SIG runs with twenty resamples and omitted MI/DPI/K options; checks native consensus-first order, default K20, role-specific probabilities, outputs and provenance. |
+| Current defaults | Real Sprocket TF/SIG runs with twenty resamples and omitted MI/DPI/K options check native consensus-first order, profile-specific settings, outputs and provenance. |
 | Legacy profile | Replacement sampling, affine MI, strict DPI and probability consensus through WDL and CWL. |
 | Native inference | Seeds, rank caches, AP-MI workspace/null generation, PCHIP bounds/warnings, expression/hub validation, adjacency replay and alias protection. |
 | Dynamic DPI | Formula, offset, hub count including empty rows, cap, fixed-epsilon equivalence, conflicting options and witness diagnostics. |

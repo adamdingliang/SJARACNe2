@@ -27,7 +27,7 @@ def native_output(final_edges=1):
             ">  Consensus candidate edges 1\n"
             ">  Consensus final edges {}\n"
             ">  Consensus source rows H 2\n"
-            ">  DPI epsilon binary64 0.025000000000000001\n"
+            ">  DPI epsilon binary64 0.050000000000000003\n"
             "A\tB\t0.12345678901234567\nB\n").format(final_edges)
 
 
@@ -35,7 +35,7 @@ class TestConsensusFirstOptions(unittest.TestCase):
     def test_profile_defaults_and_previous_order_opt_out(self):
         first = current()
         self.assertEqual(first["consensus_order"], "consensus-first")
-        self.assertEqual(first["dpi_offset"], 0.025)
+        self.assertEqual(first["dpi_offset"], 0.05)
         previous = current(consensus_order="dpi-first")
         self.assertEqual(previous["dpi_offset"], 0)
         legacy = OPTIONS.resolve_options({"profile": "legacy"}, 100)
@@ -91,7 +91,7 @@ class TestNativeConsensusAdapter(unittest.TestCase):
             command = WDL.native_consensus_command(request, current(bootstrap_num=2, min_recurrence=1))
             self.assertEqual(Path("consensus_inputs.txt").read_text(encoding="utf-8").splitlines(), list(map(str, files)))
             self.assertFalse(Path("adjacencies").exists())
-            self.assertEqual(command[command.index("--dpi-offset") + 1], "0.025")
+            self.assertEqual(command[command.index("--dpi-offset") + 1], "0.05")
             self.assertEqual(command[command.index("--min-recurrence") + 1], "1")
             self.assertEqual(command[command.index("-N") + 1], "40")
             for flag in ("-u", "-r", "-M", "-p", "--raw-mi"):
@@ -153,7 +153,7 @@ class TestNativeConsensusAdapter(unittest.TestCase):
             self.assertFalse(Path("adjacencies").exists())
             value = WDL.read_json("consensus_provenance.json")
             self.assertEqual(value["returncode"], 0)
-            self.assertEqual(value["parameters"]["dpi_offset"], 0.025)
+            self.assertEqual(value["parameters"]["dpi_offset"], 0.05)
             self.assertEqual(value["native_adjacency_sha256"], WDL.sha256("consensus.adj"))
             with Path("results/consensus_network_ncol_.txt").open(encoding="utf-8") as handle:
                 enhanced = list(csv.DictReader(handle, delimiter="\t"))

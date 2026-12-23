@@ -268,7 +268,7 @@ double resolveDynamicDpiEpsilon(std::size_t sourceRows, int referenceHubs,
       throw std::string("Dynamic DPI '--dpi-offset' must be finite and in [0,1).");
    // Branch before log2 to express the nonnegative size increase directly.
    // Native callers default offset to zero; the workflow supplies its selected
-   // offset explicitly (0.025 by default for dynamic consensus-first runs).
+   // offset explicitly from the selected workflow profile.
    const double increase = sourceRows <= static_cast<std::size_t>(referenceHubs)
       ? 0.0 : slope * std::log2(static_cast<double>(sourceRows) /
                                static_cast<double>(referenceHubs));

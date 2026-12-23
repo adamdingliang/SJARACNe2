@@ -6,18 +6,24 @@ historical checkout.
 
 ## Current and historical profiles
 
-| Setting | Current workflow profile | `--profile legacy` |
+The current workflow defaults to `--data-type bulk`. To reproduce the v0.5.0
+bulk defaults, use `-k 20 --dpi-offset 0.025` for TF or
+`-pb 0.0005 -k 20 --dpi-offset 0.025` for SIG. For prepared metacell inputs, the current workflow
+also supports [metacell defaults](../README.md#current-workflow-defaults).
+The legacy compatibility mode cannot be combined with `--data-type metacell`.
+
+| Setting | Current workflow (bulk) | `--profile legacy` |
 | --- | --- | --- |
 | Local workflow/engine | WDL 1.3 / Sprocket; CWL selectable | Same |
 | Network type | Required `--network-type TF` or `SIG`, even with explicit `pb` | Optional; does not change legacy probability |
 | Per-resample sampling | `ceil(0.8*N)` observations without replacement | N draws with replacement, native `-r 1` |
 | Native seeds | `-S 1` through `-S 100` by default | Same; `-r 1` is not a seed |
 | MI conversion | Experimental PCHIP | Affine; omit native `-M` |
-| Per-resample `pb` | TF `0.001`; SIG `0.0005` | `1e-7` |
+| Per-resample `pb` | `0.001` | `1e-7` |
 | AP-MI Npar limit | 40 | 40 |
-| Order | Raw MI -> K20/supporting-run mean MI -> DPI | Per-run DPI -> probability consensus |
-| DPI | Dynamic; Href=479, slope=0.05, offset=0.025, cap=0.30 | Strict fixed tolerance, native `-e 0` |
-| Consensus | Distinct-network recurrence K=20 | Normal-approximation `pc=1e-5` |
+| Order | Raw MI -> recurrence and supporting-run mean MI -> DPI | Per-run DPI -> probability consensus |
+| DPI | Dynamic with Href=479, slope=0.05, cap=0.30 and offset 0.05 | Strict fixed tolerance, native `-e 0` |
+| Consensus | Distinct-network recurrence K=15 | Normal-approximation `pc=1e-5` |
 | Reconstruction/annotation | Same full hub list for native `-s` and `-l` | Same |
 
 Legacy affine conversion uses the full observation count N; PCHIP calibration
@@ -57,7 +63,7 @@ Use the current profile for mixed configurations.
 Current-profile `-M affine`, `--fixed-dpi`, `--tolerance` or `-pb` changes only
 that setting. `-pc` requires `--consensus-order dpi-first`. Likewise, `-k 6`
 restores only the previous recurrence cutoff, not the legacy profile. Without
-probability consensus, fewer than 20 networks require a smaller explicit K.
+probability consensus, the resample count must be at least K.
 
 Direct saved `cwl/dpi_before_consensus.cwl` jobs retain affine `pb=1e-7`, strict
 DPI and 80% sampling without replacement, but an omitted consensus cutoff selects

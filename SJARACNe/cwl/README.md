@@ -41,10 +41,10 @@ and apply DPI to the consensus graph. Python annotates the final network using t
 full matrix.
 
 Direct callers supply resolved `scientific_options` with
-`consensus_order: consensus-first` and a matching `bootstrap_num`. Current profile
-defaults are 100 seeded 80% resamples without replacement, K20, and dynamic DPI
-with Href=479, slope=0.05, cap=0.30 and additive offset=0.025. The public CLI
-resolves omissions consistently with WDL; the shared adapter validates inputs.
+`consensus_order: consensus-first` and a matching `bootstrap_num`. Use
+`--data-type metacell` with the CLI for a prepared metacell matrix. The default
+is bulk. CWL and WDL share the [data and network defaults](../../README.md#current-workflow-defaults).
+Keep `data_type` inside `scientific_options` when supplying resolved inputs directly.
 
 ## Optional raw graph hash verification
 
