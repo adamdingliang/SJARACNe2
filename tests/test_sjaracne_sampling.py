@@ -400,9 +400,9 @@ class TestWorkflowSamplingConfiguration(unittest.TestCase):
         self.assertEqual(workflow['apmi_null_model'], 'pchip')
         self.assertTrue(workflow['dynamic_dpi'])
 
-    def test_wrapper_defaults_to_minimum_recurrence_twenty(self):
+    def test_wrapper_uses_bulk_tf_minimum_recurrence(self):
         workflow = self.run_wrapper()
-        self.assertEqual(workflow['min_recurrence'], 20)
+        self.assertEqual(workflow['min_recurrence'], 15)
         self.assertIsNone(workflow.get('p_value_consensus'))
 
     def test_wrapper_serializes_recurrence_or_explicit_legacy_probability(self):

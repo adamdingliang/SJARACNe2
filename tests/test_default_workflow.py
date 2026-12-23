@@ -114,19 +114,21 @@ class TestDefaultWorkflow(unittest.TestCase):
             outputs = None
         return output, manifest, outputs
 
-    def test_default_tf_and_sig_use_sprocket_pchip_dynamic_and_k20(self):
+    def test_default_tf_and_sig_use_sprocket_with_bulk_parameters(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             fixture = root / "input files"
             fixture.mkdir()
             expression, hubs = write_multihub_dpi_inputs(fixture)
             original_hashes = (sha256(expression), sha256(hubs))
-            for network, probability in (("TF", 0.001), ("SIG", 0.0005)):
+            probability, k, offset = 0.001, 15, 0.05
+            for network in ("TF", "SIG"):
                 with self.subTest(network=network):
                     output, manifest, outputs = self.successful_run(
                         root / (network + " with spaces"), expression, hubs, "--network-type", network)
                     options = manifest["scientific_options"]
                     self.assertEqual(options["profile"], "current")
+                    self.assertEqual(options["data_type"], "bulk")
                     self.assertEqual(options["network_type"], network)
                     self.assertEqual(options["apmi_null_model"], "pchip")
                     self.assertEqual(options["p_value_bootstrap"], probability)
@@ -135,8 +137,8 @@ class TestDefaultWorkflow(unittest.TestCase):
                     self.assertEqual(options["subsample_spec"], "80%")
                     self.assertEqual(options["depth"], 40)
                     self.assertEqual(options["consensus_order"], "consensus-first")
-                    self.assertEqual(options["dpi_offset"], 0.025)
-                    self.assertEqual(options["min_recurrence"], 20)
+                    self.assertEqual(options["dpi_offset"], offset)
+                    self.assertEqual(options["min_recurrence"], k)
                     self.assertIsNone(options["p_value_consensus"])
                     self.assertIs(manifest["in_memory_consensus"], True)
                     self.assertEqual(manifest["consensus_workers"], 2)
@@ -157,14 +159,37 @@ class TestDefaultWorkflow(unittest.TestCase):
                     metadata = (output / "bootstrap_info_.txt").read_text(encoding="utf-8")
                     self.assertIn("Consensus selection: minimum recurrence before DPI\n", metadata)
                     parameters_text = (output / "parameter_info_.txt").read_text(encoding="utf-8")
-                    self.assertEqual(float(header(parameters_text, "DPI epsilon binary64")), 0.025)
+                    self.assertEqual(float(header(parameters_text, "DPI epsilon binary64")), offset)
+                    self.assertEqual(int(header(parameters_text, "Consensus minimum recurrence K")), k)
                     self.assertEqual(header(parameters_text, "DPI H_ref"), "479")
                     self.assertEqual(header(parameters_text, "Consensus source rows H"), "3")
                     self.assertEqual(header(parameters_text, "Consensus input runs B"), "20")
                     self.assertIn("Bootstrap networks: 20\n", metadata)
-                    self.assertIn("Minimum recurrence: 20\n", metadata)
+                    self.assertIn(f"Minimum recurrence: {k}\n", metadata)
                     self.assertGreater(len((output / "consensus_network_ncol_.txt").read_bytes().splitlines()), 1)
             self.assertEqual((sha256(expression), sha256(hubs)), original_hashes)
+
+    def test_metacell_profiles_reach_native_consensus(self):
+        defaults_file = ROOT / "SJARACNe/config/default_parameters.json"
+        defaults = json.loads(defaults_file.read_text(encoding="utf-8"))["metacell"]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            expression, hubs = write_multihub_dpi_inputs(root)
+            for network in ("TF", "SIG"):
+                with self.subTest(network=network):
+                    output, manifest, outputs = self.successful_run(
+                        root / network, expression, hubs, "--network-type", network,
+                        "--data-type", "metacell", "--no-network-qc", bootstrap_num=10)
+                    self.assertEqual(manifest["scientific_options"]["data_type"], "metacell")
+                    self.assertEqual(manifest["runtime"]["default_parameters_sha256"], sha256(defaults_file))
+                    settings = defaults[network]
+                    for name in ("p_value_bootstrap", "min_recurrence", "dpi_offset"):
+                        self.assertEqual(manifest["scientific_options"][name], settings[name])
+                    self.assertEqual(outputs["SJARACNe.adjacencies"], [])
+                    info = (output / "bootstrap_info_.txt").read_text(encoding="utf-8")
+                    self.assertIn("Minimum recurrence: 10\n", info)
+                    params = (output / "parameter_info_.txt").read_text(encoding="utf-8")
+                    self.assertEqual(float(header(params, "DPI epsilon binary64")), settings["dpi_offset"])
 
     def test_legacy_profile_restores_replacement_affine_strict_and_probability_gate(self):
         with tempfile.TemporaryDirectory() as temporary:

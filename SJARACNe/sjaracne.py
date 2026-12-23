@@ -19,13 +19,13 @@ import threading
 from SJARACNe.bin.QC_input import validate_inputs
 from SJARACNe.bin.wdl_workflow import SCHEMA as PARAMETER_SCHEMA
 from SJARACNe.bin.wdl_workflow import check_cuda, runtime_fingerprint, sha256, validate_mi_backend
-from SJARACNe.workflow_options import DEFAULT_MIN_RECURRENCE, resolve_options
+from SJARACNe.workflow_options import DEFAULT_PARAMETERS, resolve_options
 
 PACKAGE = Path(__file__).resolve().parent
 SPROCKET_VERSION = "0.32.0"
 _EXECUTION_CONTEXT = ContextVar("sjaracne_cli_execution", default=None)
 SCIENTIFIC_FIELDS = (
-    "profile", "network_type", "bootstrap_num", "subsample_spec", "depth",
+    "profile", "data_type", "network_type", "bootstrap_num", "subsample_spec", "depth",
     "p_value_bootstrap", "apmi_null_model", "min_recurrence", "p_value_consensus",
     "tolerance", "dynamic_dpi", "dpi_href", "dpi_slope", "dpi_max", "dpi_offset",
     "sampling_method", "consensus_order",
@@ -243,6 +243,8 @@ def build_parser():
     common.add_argument("-o", "--output-dir", required=True, help="New or empty final output directory")
     common.add_argument("-tmp", "--tmpdir-prefix", help="Scratch parent; only a new child is used, existing contents are not deleted")
     common.add_argument("--profile", choices=("current", "legacy"), default="current")
+    common.add_argument("--data-type", choices=tuple(DEFAULT_PARAMETERS),
+                        help="Choose workflow defaults for bulk (default) or a prepared metacell matrix")
     common.add_argument("--network-type", type=str.upper, choices=("TF", "SIG"), help="Required for current profile")
     common.add_argument("--engine", choices=("sprocket", "cwl"), help="Local default sprocket; cwl retains compatibility")
     common.add_argument("--mi-backend", choices=("cpu", "cuda"), default="cpu",
@@ -254,13 +256,14 @@ def build_parser():
     common.add_argument("--cuda-in-memory-consensus", action="store_true",
                         help=argparse.SUPPRESS)
     common.add_argument("-M", "--apmi-null-model", choices=("pchip", "affine"), help="Current default PCHIP")
-    common.add_argument("-pb", "--p-value-bootstrap", type=float, help="Current TF=.001, SIG=.0005; legacy=1e-7")
+    common.add_argument("-pb", "--p-value-bootstrap", type=float,
+                        help="Override the per-resample probability for this data and network type")
     common.add_argument("-n", "--bootstrap-num", type=bootstrap_count, help="Number of networks (default100)")
     common.add_argument("-d", "--depth", type=bootstrap_count, help="AP-MI Npar limit (default40)")
     common.add_argument("-c", "--config-dir", help="ARACNe configuration directory; default bundled")
     consensus = common.add_mutually_exclusive_group()
     consensus.add_argument("-k", "--min-recurrence", type=minimum_recurrence,
-                           help="Minimum distinct-network support (current default K={})".format(DEFAULT_MIN_RECURRENCE))
+                           help="Override minimum support in distinct resampled networks")
     consensus.add_argument("-pc", "--p-value-consensus", type=consensus_probability, help="Legacy normal-approximation consensus probability")
     sampling = common.add_mutually_exclusive_group()
     sampling.add_argument("-sf", "--subsample-fraction", type=sampling_fraction, help="Fraction without replacement; current default.8")
@@ -274,7 +277,7 @@ def build_parser():
     common.add_argument("--dpi-slope", type=dpi_positive_slope)
     common.add_argument("--dpi-max", type=dpi_maximum)
     common.add_argument("--dpi-offset", type=dpi_offset,
-                        help="Additive dynamic-DPI tolerance offset before the cap; current consensus-first default0.025, dpi-first default0")
+                        help="Override the dynamic-DPI offset before the cap (DPI-first defaults to zero)")
     common.add_argument("--consensus-order", choices=("consensus-first", "dpi-first"),
                         help="Current default consensus-first; dpi-first retains the previous order")
     common.add_argument("--verify-raw-hashes", action="store_true",
@@ -1033,7 +1036,8 @@ def main(argv=None):
         write_json(job_file, job)
         record.update(state="running", argv=command, job_file=str(job_file))
         write_json(manifest_path, record)
-        logging.info("Profile=%s engine=%s MI backend=%s; evidence: %s", parameters["profile"], engine, mi_backend, output)
+        logging.info("Profile=%s data_type=%s engine=%s MI backend=%s output=%s",
+                     parameters["profile"], parameters.get("data_type", "unspecified"), engine, mi_backend, output)
         token = _EXECUTION_CONTEXT.set({"env": environment, "stdout": output / "engine.stdout.log", "stderr": output / "engine.stderr.log"})
         try:
             run_shell_command_call(command)

@@ -5,22 +5,26 @@ execution. Engine selection and scheduler resources are configured elsewhere;
 neither selects a scientific profile implicitly.
 
 Attributes:
-    DEFAULT_MIN_RECURRENCE (int): Inclusive consensus support threshold for
-        current workflows and the standalone consensus API.
+    DEFAULT_PARAMETERS (dict): Current defaults by data type and network type.
+    DEFAULT_MIN_RECURRENCE (int): Standalone consensus support threshold.
     OPTION_NAMES (set[str]): Scientific keys accepted in profile requests.
-    NETWORK_PROBABILITIES (dict[str, float]): Current-profile default null-tail
-        probabilities for TF and SIG networks, not biological FDR estimates.
+    NETWORK_PROBABILITIES (dict[str, float]): Bulk TF and SIG null probabilities.
 """
+import json
 import math
+from pathlib import Path
 import re
 
 
 OPTION_NAMES = {
-    "profile", "network_type", "sampling_method", "bootstrap_num", "subsample_spec", "depth",
+    "profile", "data_type", "network_type", "sampling_method", "bootstrap_num", "subsample_spec", "depth",
     "p_value_bootstrap", "apmi_null_model", "min_recurrence", "p_value_consensus", "tolerance",
     "dynamic_dpi", "dpi_href", "dpi_slope", "dpi_max", "dpi_offset", "consensus_order",
 }
-NETWORK_PROBABILITIES = {"TF": 0.001, "SIG": 0.0005}
+DEFAULT_PARAMETERS_FILE = Path(__file__).parent / "config" / "default_parameters.json"
+DEFAULT_PARAMETERS = json.loads(DEFAULT_PARAMETERS_FILE.read_text(encoding="utf-8"))
+NETWORK_PROBABILITIES = {key: values["p_value_bootstrap"] for key, values in DEFAULT_PARAMETERS["bulk"].items()}
+# Standalone consensus has no data type or TF/SIG selector. Keep its original cutoff.
 DEFAULT_MIN_RECURRENCE = 20
 
 
@@ -110,9 +114,10 @@ def selected_count(spec, observation_count):
 def resolve_options(parameters, observation_count):
     """Resolve profile defaults and reject incompatible scientific settings.
 
-    The current profile requires an explicit TF/SIG network type and defaults
-    to 80% sampling without replacement, PCHIP cutoffs, K=20 consensus before
-    dynamic DPI, and an additive tolerance offset of 0.025.
+    The current profile requires an explicit TF/SIG network type. Data type
+    defaults to bulk. Together these select the MI probability, minimum
+    recurrence and consensus-first dynamic DPI offset. Both data types use
+    80% sampling without replacement and PCHIP cutoffs by default.
     The legacy profile defaults to full-size sampling with replacement, affine
     cutoffs with ``pb=1e-7``, strict DPI and consensus ``pc=1e-5``. It selects
     retained compatibility behavior in the current executable, not an old
@@ -153,6 +158,11 @@ def resolve_options(parameters, observation_count):
     profile = values.get("profile", "current")
     if profile not in ("current", "legacy"):
         raise ValueError("profile must be current or legacy")
+    data_type = values.get("data_type", "bulk")
+    if not isinstance(data_type, str) or data_type not in DEFAULT_PARAMETERS:
+        raise ValueError("data_type must be bulk or metacell")
+    if profile == "legacy" and data_type != "bulk":
+        raise ValueError("The legacy profile does not support metacell data")
     order = values.get("consensus_order", "dpi-first" if profile == "legacy" else "consensus-first")
     if order not in ("consensus-first", "dpi-first"):
         raise ValueError("consensus_order must be consensus-first or dpi-first")
@@ -163,8 +173,13 @@ def resolve_options(parameters, observation_count):
         network = network.upper()
     if network not in (None, "TF", "SIG"):
         raise ValueError("network_type must be TF or SIG")
-    if profile == "current" and network is None:
-        raise ValueError("The current profile requires network_type TF or SIG, even with explicit pb")
+    if profile == "current":
+        if network is None:
+            raise ValueError("The current profile requires network_type TF or SIG, even with explicit pb")
+        values["data_type"] = data_type
+        defaults = DEFAULT_PARAMETERS[data_type][network]
+    else:
+        defaults = {"p_value_bootstrap": 1e-7}
     n = integer(values.get("bootstrap_num", 100), "bootstrap_num")
     depth = integer(values.get("depth", 40), "depth")
     method = values.get("sampling_method", "with-replacement" if profile == "legacy" else "without-replacement")
@@ -195,8 +210,7 @@ def resolve_options(parameters, observation_count):
     else:
         spec = values.get("subsample_spec", "80%")
         m = selected_count(spec, observation_count)
-    pb_default = 1e-7 if profile == "legacy" else NETWORK_PROBABILITIES[network]
-    pb = finite_number(values.get("p_value_bootstrap", pb_default), "p_value_bootstrap", 0, 1,
+    pb = finite_number(values.get("p_value_bootstrap", defaults["p_value_bootstrap"]), "p_value_bootstrap", 0, 1,
                        lower_inclusive=False)
     # pb=1 bypasses the null-cutoff lookup in the native executable as well.
     if model == "pchip" and pb != 1:
@@ -213,7 +227,7 @@ def resolve_options(parameters, observation_count):
     if profile == "legacy" and pc is None:
         pc = 1e-5
     if pc is None:
-        k = integer(DEFAULT_MIN_RECURRENCE if k is None else k, "min_recurrence")
+        k = integer(defaults["min_recurrence"] if k is None else k, "min_recurrence")
         if k > n:
             raise ValueError("minimum recurrence exceeds bootstrap_num")
     else:
@@ -221,8 +235,9 @@ def resolve_options(parameters, observation_count):
     if order == "consensus-first" and pc is not None:
         raise ValueError("consensus-first requires min_recurrence; use consensus_order dpi-first for p_value_consensus")
     if dynamic:
-        values["dpi_offset"] = finite_number(values.get("dpi_offset", 0.025 if order == "consensus-first" else 0),
-                                              "dpi_offset", 0, 1, upper_inclusive=False)
+        offset = defaults["dpi_offset"] if order == "consensus-first" else 0
+        values["dpi_offset"] = finite_number(values.get("dpi_offset", offset), "dpi_offset", 0, 1,
+                                             upper_inclusive=False)
     tuning = {key: values[key] for key in ("dpi_href", "dpi_slope", "dpi_max", "dpi_offset") if key in values}
     if tuning and not dynamic:
         raise ValueError("DPI tuning parameters require dynamic_dpi")

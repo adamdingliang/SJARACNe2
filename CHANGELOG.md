@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Set bulk TF and SIG defaults to a minimum of 15 supporting resamples, a dynamic
+  DPI offset of 0.05 and an MI probability of 0.001. DREAM tuning informed the TF
+  settings. On BRCA100, LUAD517 and BLCA406, applying them to SIG increased target
+  coverage and reduced edge agreement between seed sets.
+- Add `--data-type metacell` for pre-aggregated expression matrices. Bulk remains
+  the default for TF and SIG networks. Explicit settings override either profile.
+
 ## v0.5.0
 
 - Add optional CUDA adaptive-partitioning MI on Linux and WSL, with eight

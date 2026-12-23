@@ -17,7 +17,7 @@ import subprocess
 import sys
 
 from .QC_input import validate_inputs
-from ..workflow_options import OPTION_NAMES, integer, resolve_options
+from ..workflow_options import DEFAULT_PARAMETERS_FILE, OPTION_NAMES, integer, resolve_options
 
 
 PACKAGE = Path(__file__).resolve().parents[1]
@@ -205,7 +205,7 @@ def runtime_fingerprint(config_dir=None, mi_backend="cpu"):
 
     Returns:
         dict: Hashes of package-root/bin Python sources, the native executable,
-            the native threshold configuration and the bundled PCHIP model data.
+            the native thresholds, bundled workflow defaults and PCHIP model.
             Interpreter and dependency versions are not included.
 
     Raises:
@@ -222,6 +222,7 @@ def runtime_fingerprint(config_dir=None, mi_backend="cpu"):
         "native_sha256": sha256(binary),
         "config_sha256": {"config_threshold.txt": sha256(config / "config_threshold.txt")},
         "pchip_data_sha256": sha256(PACKAGE / "config/apmi_pchip.json"),
+        "default_parameters_sha256": sha256(DEFAULT_PARAMETERS_FILE),
     }
     if mi_backend == "cuda":
         fingerprint["native_cuda_sha256"] = sha256(cuda_executable())
