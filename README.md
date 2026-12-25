@@ -15,7 +15,7 @@ from gene expression data. It builds transcription factor (TF) and signaling
 [Inputs](#inputs) · [Configuration](#configuration) ·
 [Outputs](#outputs) · [Documentation](#documentation) · [Citation](#citation)
 
-> [SJARACNe2 v0.5.0](https://github.com/adamdingliang/SJARACNe2/releases/tag/v0.5.0) supports [CUDA inference](#build-with-cuda) on Linux and WSL.
+> [SJARACNe2 v0.5.1](https://github.com/adamdingliang/SJARACNe2/releases/tag/v0.5.1) adds [metacell profiles and updated bulk defaults](#current-workflow-defaults) for TF and SIG networks on CPU and [CUDA](#build-with-cuda).
 
 ## Features
 
@@ -66,7 +66,7 @@ manager. Install Sprocket separately as described above.
 The committed `uv.lock` pins dependencies. In a Linux or WSL terminal:
 
 ```bash
-git clone --branch v0.5.0 --depth 1 https://github.com/adamdingliang/SJARACNe2.git
+git clone --branch v0.5.1 --depth 1 https://github.com/adamdingliang/SJARACNe2.git
 cd SJARACNe2
 
 uv sync --locked --python 3.11
