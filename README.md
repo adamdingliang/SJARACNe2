@@ -153,10 +153,13 @@ metacell. Prepare the metacells before running SJARACNe2.
 ```bash
 sjaracne local --data-type metacell --network-type TF \
   -e metacells.exp -g TF.txt -o results/metacell_tf
+
+sjaracne local --data-type metacell --network-type SIG \
+  -e metacells.exp -g SIG.txt -o results/metacell_sig
 ```
 
-For a signaling network, use `--network-type SIG` and supply the SIG hub list.
-Omitting `--data-type` preserves the bulk defaults.
+Omitting `--data-type` selects bulk. Run `sjaracne local --help` to see all four
+combinations and their defaults.
 
 ## Inputs
 
@@ -202,20 +205,24 @@ copies without modifying the original files.
 
 ### Current workflow defaults
 
-The [parameter file](SJARACNe/config/default_parameters.json) supplies these
-settings for both CPU and CUDA. Explicit options take precedence. The metacell
-profile was tuned on four THP-1 Perturb-seq screens and awaits independent validation.
+`--data-type` and `--network-type` select a row from the
+[parameter file](SJARACNe/config/default_parameters.json) for both CPU and CUDA.
+Use `-pb`, `-k` or `--dpi-offset` to override individual settings.
 
 | Data type | Network | MI probability `-pb` | Support `-k` | Dynamic DPI offset |
 | --- | --- | ---: | ---: | ---: |
 | Bulk (default) | TF | 0.001 | 15 | 0.05 |
 | Bulk (default) | SIG | 0.001 | 15 | 0.05 |
-| Metacell | TF | 0.002 | 10 | 0.05 |
+| Metacell | TF | 0.005 | 10 | 0.05 |
 | Metacell | SIG | 0.01 | 10 | 0.075 |
 
 Bulk TF and SIG use the same settings. The effective DPI tolerance still depends
 on the number of hubs. To reproduce the v0.5.0 bulk defaults, use
 `-k 20 --dpi-offset 0.025` for TF or `-pb 0.0005 -k 20 --dpi-offset 0.025` for SIG.
+
+The [prediction accuracy report](https://github.com/adamdingliang/sjaracne_benchmark/blob/main/benchmarks/prediction_accuracy/README.md)
+compares the metacell settings on four THP-1 screens and six donor screens.
+The donor results informed the final selection, so they are exploratory.
 
 Both data types share the following settings.
 

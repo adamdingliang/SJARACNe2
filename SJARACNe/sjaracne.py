@@ -227,6 +227,22 @@ def add_network_qc_arguments(parser):
                         help="Directory for the HTML report and two TSVs")
 
 
+def _parameter_help():
+    """Show the same packaged defaults used to resolve workflow requests."""
+    rows = [
+        "Current workflow defaults for CPU and CUDA (consensus-first)",
+        "  --data-type  --network-type     -pb    -k    --dpi-offset",
+    ]
+    for data_type, networks in DEFAULT_PARAMETERS.items():
+        for network, settings in networks.items():
+            rows.append(
+                f"  {data_type:<13}{network:<16}{settings['p_value_bootstrap']:>6g}"
+                f"{settings['min_recurrence']:>6}{settings['dpi_offset']:>16g}"
+            )
+    rows.append("Use -pb, -k or --dpi-offset to override individual settings.")
+    return "\n".join(rows)
+
+
 def build_parser():
     """Build the CLI without resolving dataset-dependent scientific options.
 
@@ -242,10 +258,12 @@ def build_parser():
     common.add_argument("-g", "--hub-genes", required=True, help="Source IDs matching the matrix's first column")
     common.add_argument("-o", "--output-dir", required=True, help="New or empty final output directory")
     common.add_argument("-tmp", "--tmpdir-prefix", help="Scratch parent; only a new child is used, existing contents are not deleted")
-    common.add_argument("--profile", choices=("current", "legacy"), default="current")
+    common.add_argument("--profile", choices=("current", "legacy"), default="current",
+                        help="Workflow mode (default current). Legacy supports bulk only.")
     common.add_argument("--data-type", choices=tuple(DEFAULT_PARAMETERS),
-                        help="Choose workflow defaults for bulk (default) or a prepared metacell matrix")
-    common.add_argument("--network-type", type=str.upper, choices=("TF", "SIG"), help="Required for current profile")
+                        help="Select defaults for bulk samples (default) or pre-aggregated metacells")
+    common.add_argument("--network-type", type=str.upper, choices=("TF", "SIG"),
+                        help="Transcription factors (TF) or signaling proteins (SIG). Required for the current workflow.")
     common.add_argument("--engine", choices=("sprocket", "cwl"), help="Local default sprocket; cwl retains compatibility")
     common.add_argument("--mi-backend", choices=("cpu", "cuda"), default="cpu",
                         help="MI scorer (default cpu). CUDA uses one local inference task at a time.")
@@ -292,7 +310,8 @@ def build_parser():
     common.add_argument("--inference-memory", default="4 GiB", help="Sprocket-only per-reconstruction memory request")
     common.add_argument("--consensus-memory", default="8 GiB", help="Sprocket-only consensus memory request")
     commands = parser.add_subparsers(dest="subcommand")
-    local = commands.add_parser("local", aliases=["run"], parents=[common], help="WDL/Sprocket local workflow")
+    local = commands.add_parser("local", aliases=["run"], parents=[common], help="WDL/Sprocket local workflow",
+                                formatter_class=argparse.RawDescriptionHelpFormatter, epilog=_parameter_help())
     local.add_argument("-s", "--serial", action="store_true", help="One local task at a time")
     qc = commands.add_parser("qc", help="Generate QC reports for an existing consensus network")
     add_network_qc_arguments(qc)

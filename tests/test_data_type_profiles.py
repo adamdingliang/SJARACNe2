@@ -1,6 +1,8 @@
 """Regression tests for data-type defaults and resolved workflow requests."""
+import io
 import json
 import unittest
+from contextlib import redirect_stdout
 
 import test_workflow_cli
 from SJARACNe.workflow_options import resolve_options
@@ -8,7 +10,7 @@ from SJARACNe.workflow_options import resolve_options
 
 # Expected scientific defaults are independent of the packaged JSON.
 BULK = {"TF": (0.001, 15, 0.05), "SIG": (0.001, 15, 0.05)}
-METACELL = {"TF": (0.002, 10, 0.05), "SIG": (0.01, 10, 0.075)}
+METACELL = {"TF": (0.005, 10, 0.05), "SIG": (0.01, 10, 0.075)}
 FIELDS = ("p_value_bootstrap", "min_recurrence", "dpi_offset")
 
 
@@ -38,6 +40,30 @@ class TestDataTypeProfiles(unittest.TestCase):
                 self.assertEqual(settings["consensus_order"], "consensus-first")
                 self.assertTrue(settings["dynamic_dpi"])
                 self.assertEqual(resolve_options(settings, 106), settings)
+
+    def test_workflow_help_lists_all_four_defaults(self):
+        parser = test_workflow_cli.CLI.build_parser()
+        for command in ("local", "run"):
+            output = io.StringIO()
+            with self.subTest(command=command), redirect_stdout(output), self.assertRaises(SystemExit) as result:
+                parser.parse_args([command, "--help"])
+            self.assertEqual(result.exception.code, 0)
+            rows = [line.split() for line in output.getvalue().splitlines()]
+            for data_type, profiles in (("bulk", BULK), ("metacell", METACELL)):
+                for network, expected in profiles.items():
+                    self.assertIn([data_type, network, *map(str, expected)], rows)
+
+    def test_individual_overrides_preserve_other_metacell_tf_defaults(self):
+        parser = test_workflow_cli.CLI.build_parser()
+        base = ["local", "-e", "expression.exp", "-g", "hubs.txt", "-o", "out",
+                "--network-type", "TF", "--data-type", "metacell"]
+        for flag, value, expected in (("-pb", "0.002", (0.002, 10, 0.05)),
+                                      ("-k", "15", (0.005, 15, 0.05)),
+                                      ("--dpi-offset", "0", (0.005, 10, 0.0))):
+            with self.subTest(flag=flag):
+                args = parser.parse_args(base + [flag, value])
+                options = resolve_options(test_workflow_cli.CLI.science_request(args), 125)
+                self.assertEqual(tuple(options[k] for k in FIELDS), expected)
 
     def test_cli_overrides_take_precedence(self):
         parser = test_workflow_cli.CLI.build_parser()
