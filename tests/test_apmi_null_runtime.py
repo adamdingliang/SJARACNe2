@@ -331,7 +331,9 @@ class TestApmiNullWorkflowWiring(unittest.TestCase):
                 explicit = self.render_wrapper("-M", "pchip", "-pb", "0.007", hub_name=hub_name)
                 self.assertEqual(explicit['p_value_bootstrap'], 0.007)
         sig = self.render_wrapper(network_type='SIG', hub_name='TF_named_but_explicit_SIG.txt')
-        self.assertEqual(sig['p_value_bootstrap'], 0.0005)
+        self.assertEqual(sig['p_value_bootstrap'], 0.001)
+        metacell = self.render_wrapper("--data-type", "metacell", network_type="SIG", hub_name="TF_hubs.txt")
+        self.assertEqual(metacell["p_value_bootstrap"], 0.01)
 
     def test_wrapper_rejects_removed_acknowledgement_option(self):
         with self.assertRaises(SystemExit):

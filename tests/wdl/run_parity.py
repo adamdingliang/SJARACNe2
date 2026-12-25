@@ -31,6 +31,7 @@ WDL = ROOT / "SJARACNe/wdl/sjaracne.wdl"
 CWL = ROOT / "SJARACNe/cwl/dpi_before_consensus.cwl"
 NATIVE = ROOT / "SJARACNe/bin/sjaracne.exe"
 SPROCKET_VERSION = "0.32.0"
+EXPECTED_BULK_MIN_RECURRENCE = 15
 PATH_HEADER = re.compile(r"^(>\s+(?:Input file|Subnetwork file)\s+).*$")
 PARAMETER_PATH_HEADER = re.compile(
     r"^(>\s+(?:Input file\s+|Subnetwork file\s+|Output network:\s+)).*$"
@@ -425,7 +426,7 @@ class ParityRun:
         count = options["bootstrap_num"]
         pc = options.get("p_value_consensus", 1e-5 if options.get("profile") == "legacy" else None)
         if pc is None:
-            k = options.get("min_recurrence", 20)
+            k = options.get("min_recurrence", EXPECTED_BULK_MIN_RECURRENCE)
             expected_metadata = {
                 "Total edge tested": str(len(support)), "Consensus selection": "minimum recurrence",
                 "Bootstrap networks": str(count), "Minimum recurrence": str(k),
@@ -528,14 +529,14 @@ class ParityRun:
                         self.check(name + ":" + path.name + ":compatibility_pb",
                                    float(header_value(text, "MI P-value")) == 1e-7 and "PCHIP" not in text)
                 elif name in ("current_tf_defaults", "current_sig_defaults"):
-                    expected_pb = 0.001 if name == "current_tf_defaults" else 0.0005
+                    expected_pb = 0.001
                     parameters = json.loads(wdl["parameters"].read_text(encoding="utf-8"))["parameters"]
                     self.check(name + ":resolved_defaults", parameters["apmi_null_model"] == "pchip"
                                and parameters["p_value_bootstrap"] == expected_pb
                                and parameters["dynamic_dpi"] is True
                                and parameters["sampling_method"] == "without-replacement"
                                and parameters["subsample_spec"] == "80%"
-                               and parameters["min_recurrence"] == 20)
+                               and parameters["min_recurrence"] == EXPECTED_BULK_MIN_RECURRENCE)
                     for adjacency, provenance in zip(wdl["adjacencies"], wdl["run_provenance"]):
                         text = adjacency.read_text(encoding="utf-8")
                         argv = json.loads(provenance.read_text(encoding="utf-8"))["argv"]

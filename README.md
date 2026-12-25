@@ -15,7 +15,7 @@ from gene expression data. It builds transcription factor (TF) and signaling
 [Inputs](#inputs) · [Configuration](#configuration) ·
 [Outputs](#outputs) · [Documentation](#documentation) · [Citation](#citation)
 
-> [SJARACNe2 v0.5.0](https://github.com/adamdingliang/SJARACNe2/releases/tag/v0.5.0) supports [CUDA inference](#build-with-cuda) on Linux and WSL.
+> [SJARACNe2 v0.5.1](https://github.com/adamdingliang/SJARACNe2/releases/tag/v0.5.1) adds [metacell profiles and updated bulk defaults](#current-workflow-defaults) for TF and SIG networks on CPU and [CUDA](#build-with-cuda).
 
 ## Features
 
@@ -66,7 +66,7 @@ manager. Install Sprocket separately as described above.
 The committed `uv.lock` pins dependencies. In a Linux or WSL terminal:
 
 ```bash
-git clone --branch v0.5.0 --depth 1 https://github.com/adamdingliang/SJARACNe2.git
+git clone --branch v0.5.1 --depth 1 https://github.com/adamdingliang/SJARACNe2.git
 cd SJARACNe2
 
 uv sync --locked --python 3.11
@@ -122,9 +122,9 @@ sjaracne local --network-type TF \
 A successful run publishes network files under `results/brca100_tf_check/`
 and records its settings and completion state in `sjaracne_run.json`.
 
-### Full TF and SIG networks
+### Bulk TF and SIG networks
 
-Omit `-n` and `-k` to use **100 resamples and K=20**. These examples request
+Omit `-n` and `-k` for **100 resamples and K=15** for both TF and SIG. These examples request
 three task slots and a 12-GiB scheduling budget; adjust them to fit the
 resources available to Linux/WSL.
 
@@ -141,11 +141,25 @@ sjaracne local --network-type SIG \
 Run resource-heavy examples one at a time on memory-limited machines. Each
 Sprocket invocation has its own budget, not a shared machine-wide memory limit.
 
-For your own dataset, replace the example matrix and hub-list paths with your
-prepared inputs. `TF` selects the default per-resample probability
-`pb=0.001`; `SIG` selects `pb=0.0005`. It does **not** choose or modify your hub
-list. The network type is required for the current profile, even with an
-explicit `-pb` override.
+For your own dataset, supply your prepared expression matrix and hub list.
+The current workflow requires `--network-type TF` or `--network-type SIG`,
+even with an explicit `-pb` override. The hub list determines the actual sources.
+
+### Metacell networks
+
+Use `--data-type metacell` when each observation is an already aggregated
+metacell. Prepare the metacells before running SJARACNe2.
+
+```bash
+sjaracne local --data-type metacell --network-type TF \
+  -e metacells.exp -g TF.txt -o results/metacell_tf
+
+sjaracne local --data-type metacell --network-type SIG \
+  -e metacells.exp -g SIG.txt -o results/metacell_sig
+```
+
+Omitting `--data-type` selects bulk. Run `sjaracne local --help` to see all four
+combinations and their defaults.
 
 ## Inputs
 
@@ -191,15 +205,35 @@ copies without modifying the original files.
 
 ### Current workflow defaults
 
+`--data-type` and `--network-type` select a row from the
+[parameter file](SJARACNe/config/default_parameters.json) for both CPU and CUDA.
+Use `-pb`, `-k` or `--dpi-offset` to override individual settings.
+
+| Data type | Network | MI probability `-pb` | Support `-k` | Dynamic DPI offset |
+| --- | --- | ---: | ---: | ---: |
+| Bulk (default) | TF | 0.001 | 15 | 0.05 |
+| Bulk (default) | SIG | 0.001 | 15 | 0.05 |
+| Metacell | TF | 0.005 | 10 | 0.05 |
+| Metacell | SIG | 0.01 | 10 | 0.075 |
+
+Bulk TF and SIG use the same settings. The effective DPI tolerance still depends
+on the number of hubs. To reproduce the v0.5.0 bulk defaults, use
+`-k 20 --dpi-offset 0.025` for TF or `-pb 0.0005 -k 20 --dpi-offset 0.025` for SIG.
+
+The [prediction accuracy report](https://github.com/adamdingliang/sjaracne_benchmark/blob/main/benchmarks/prediction_accuracy/README.md)
+compares the metacell settings on four THP-1 screens and six donor screens.
+The donor results informed the final selection, so they are exploratory.
+
+Both data types share the following settings.
+
 | Setting | Default |
 | --- | --- |
 | Workflow / engine | WDL 1.3 / Sprocket 0.32.0 |
 | Resampling | 80% of observations without replacement; 100 networks, seeds 1–100 |
-| Per-resample probability `pb` | TF: `0.001`; SIG: `0.0005` |
 | Mutual information (MI) cutoff | PCHIP calibration; Npar=40 |
 | Operation order | MI resampling → consensus → DPI |
-| DPI pruning | Dynamic; Href=479, slope=0.05, offset=0.025, cap=0.30 |
-| Consensus | K=20 distinct resamples; mean MI over supporting runs |
+| DPI pruning | Dynamic with Href=479, slope=0.05 and cap=0.30 |
+| Consensus | At least K distinct resamples, mean MI over supporting runs |
 | Network QC | HTML report and two metric tables after reconstruction |
 | Local scheduling | Four task slots; 16 GiB memory budget |
 
@@ -220,10 +254,10 @@ sjaracne local --network-type TF -pb 0.002 --fixed-dpi \
 | --- | --- |
 | `-pb VALUE` | Override the per-resample MI null-tail probability, not a biological false-discovery rate. |
 | `-n COUNT` | Number of resampled networks (default: 100). |
-| `-k COUNT` or `--min-recurrence COUNT` | Retain edges present in at least `COUNT` distinct resampled networks. Current-profile default: **K=20**; requires `1 <= K <= n`. If `n < 20`, supply a smaller K explicitly. |
+| `-k COUNT` or `--min-recurrence COUNT` | Retain edges present in at least `COUNT` distinct resampled networks. Supply a smaller K if the default exceeds the number of resamples. Requires `1 <= K <= n`. |
 | `--subsample-fraction 0.8` or `--subsample-size 80` | Select a fraction or exact number of observations without replacement; use only one. |
 | `--fixed-dpi` or `--tolerance 0.1` | Use strict DPI (epsilon=0), or fixed positive epsilon. Larger epsilon relaxes pruning. |
-| `--dpi-offset VALUE` | Add a finite offset in `[0,1)` before the dynamic cap; default 0.025 for consensus-first, zero for DPI-first. Requires dynamic DPI. |
+| `--dpi-offset VALUE` | Add a finite offset in `[0,1)` before the dynamic cap. Consensus-first uses the table above. DPI-first defaults to zero. Requires dynamic DPI. |
 | `--dpi-href`, `--dpi-slope`, `--dpi-max` | Adjust the dynamic tolerance schedule; incompatible with fixed DPI. Href remains 479 by default. |
 | `--consensus-order consensus-first` or `dpi-first` | Select operation order. Current defaults to consensus-first; legacy requires DPI-first. |
 | `--mi-backend cuda` | Use CUDA for MI scoring after the [CUDA build](#build-with-cuda). CPU is the default. Omit `--jobs` for a single GPU. |

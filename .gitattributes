@@ -1,5 +1,6 @@
 # Preserve hash-pinned model bytes and the exporter's recorded source digest.
 SJARACNe/config/apmi_pchip.json -text
+SJARACNe/config/default_parameters.json text eol=lf
 tools/export_apmi_pchip.py text eol=lf
 
 # Keep the small regression shell tests runnable in WSL after Windows checkouts.

@@ -25,16 +25,20 @@ sjaracne local --network-type SIG \
   -o brca100_sig
 ```
 
-TF selects `pb=0.001`; SIG selects `pb=0.0005`. Override with `-pb`. The current
+Bulk TF and SIG both use `pb=0.001`. Override with `-pb`. The current
 profile requires a network type even with an explicit probability. Supply inputs
 using the [matrix and ID rules](../../README.md#inputs); the same full hub list
 supplies native `-s` and `-l`.
 
 ## Default parameter values
 
-The current profile uses 100 seeded 80% resamples, K20 candidate selection,
-supporting-run mean MI and one final DPI pass. These are workflow defaults;
-[bare native defaults differ](../../docs/BACKWARD_COMPATIBILITY.md#direct-native-executable).
+Omit `--data-type` for bulk. For a prepared metacell matrix, use
+`--data-type metacell` or set `"SJARACNe.data_type": "metacell"` in direct
+WDL inputs. The CLI and preparation task resolve the MI probability, minimum
+support K and dynamic DPI offset from the same [parameter file](../config/default_parameters.json).
+See the [four combinations](../../README.md#current-workflow-defaults).
+Explicit overrides take precedence. The legacy profile does not support metacell.
+[Bare native defaults differ](../../docs/BACKWARD_COMPATIBILITY.md#direct-native-executable).
 
 | Setting | Current workflow default |
 | --- | --- |
@@ -42,20 +46,19 @@ supporting-run mean MI and one final DPI pass. These are workflow defaults;
 | Sampling | 80% without replacement; `ceil(0.8 * N)` observations |
 | AP-MI Npar limit | 40 |
 | MI conversion | Experimental PCHIP |
-| Per-resample probability | TF `0.001`; SIG `0.0005` |
+| Per-resample probability | Selected by data type and network type |
 | Order | Raw MI resamples, K-support consensus, supporting-run mean MI, then DPI |
-| DPI | Dynamic epsilon, Href=479, slope=0.05, cap=0.30, additive offset=0.025 |
-| Consensus | Edge present in at least 20 distinct resampled networks |
+| DPI | Dynamic epsilon with Href=479, slope=0.05, cap=0.30 and the selected offset |
+| Consensus | Minimum support of 15 resamples for bulk and 10 for metacell |
 | Raw-graph hash re-verification | Off; operational option `--verify-raw-hashes` |
 | Network QC | On after the final network is built |
 
 ### Recurrence cutoff
 
-K20 is an operating choice, not a biological FDR guarantee or a universal optimum.
-Inspect target coverage: the bundled BRCA100 example becomes sparse at K20.
-A smaller K may suit scRNA-seq, but no single-cell default or dynamic-K rule has
-been validated. Override with `-k COUNT`; `-k 6` restores only the previous
-recurrence cutoff. See the [benchmark summary](https://github.com/adamdingliang/sjaracne_benchmark/pull/4).
+K is an absolute count. Inspect target coverage, especially with few observations.
+Use `-k COUNT` to override the selected support threshold. Metacell settings
+are provisional pending validation beyond THP-1.
+See the [bulk benchmark summary](https://github.com/adamdingliang/sjaracne_benchmark/pull/4).
 
 ### Dynamic DPI tolerance
 
@@ -65,11 +68,7 @@ One scalar tolerance applies to the final consensus graph:
 epsilon(H) = min(dpi_max, dpi_offset + dpi_slope * max(0, log2(H / dpi_href)))
 ```
 
-With the workflow defaults:
-
-```text
-epsilon(H) = min(0.30, 0.025 + 0.05 * max(0, log2(H / 479)))
-```
+For bulk with consensus first, the offset is 0.05 for both TF and SIG.
 
 `H` counts unique reconstructed source rows, including zero-target rows. Larger
 epsilon relaxes pruning. At or below Href, epsilon equals the offset, subject to
@@ -113,7 +112,7 @@ sjaracne local --network-type TF --consensus-order dpi-first \
 ```
 
 ```bash
-# Current sampling and K=20, but strict fixed DPI:
+# Bulk TF defaults with strict fixed DPI
 sjaracne local --network-type TF --fixed-dpi \
   -e /absolute/path/input.exp -g /absolute/path/hubs.txt -o strict_tf
 
@@ -169,11 +168,11 @@ sprocket --skip-config-search --config SJARACNe/wdl/sprocket.local.toml \
 ```
 
 Omitted scientific inputs use the CLI's shared profile resolver. This example
-sets K6 explicitly: fewer than 20 resamples require a smaller K, with no automatic
-support-fraction rescaling. `profile: legacy` selects historical settings and
+sets K6 explicitly. If the resample count is below the selected K, specify
+a smaller K explicitly. `profile: legacy` selects historical settings and
 makes `network_type` optional.
 
-Optional scientific inputs include `sampling_method`, `subsample_spec`, `depth`,
+Optional scientific inputs include `data_type`, `sampling_method`, `subsample_spec`, `depth`,
 `p_value_bootstrap`, `apmi_null_model`, `min_recurrence`, `p_value_consensus`,
 `tolerance`, `dynamic_dpi`, `dpi_href`, `dpi_slope`, `dpi_max`, `dpi_offset` and
 `consensus_order`. Replacement and unique-sampling inputs cannot be combined.

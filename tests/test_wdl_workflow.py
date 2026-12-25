@@ -41,7 +41,7 @@ class TestWdlParameters(unittest.TestCase):
             "sampling_method": "without-replacement",
             "p_value_bootstrap": 0.001, "apmi_null_model": "pchip",
             "dynamic_dpi": True,
-            "min_recurrence": 20, "p_value_consensus": None,
+            "min_recurrence": 15, "dpi_offset": 0.05, "p_value_consensus": None,
         }.items():
             self.assertEqual(values[name], expected, name)
         self.assertNotIn('tolerance', values)
@@ -52,9 +52,11 @@ class TestWdlParameters(unittest.TestCase):
         for parameters in ({}, {'p_value_bootstrap': 0.001}, {'apmi_null_model': 'pchip'}):
             with self.subTest(parameters=parameters), self.assertRaisesRegex(ValueError, 'network_type'):
                 WDL.validate_parameters(parameters, 100)
-        for network, probability in (('TF', 0.001), ('SIG', 0.0005)):
+        for network in ('TF', 'SIG'):
             values = WDL.validate_parameters({'network_type': network}, 100)
-            self.assertEqual(values['p_value_bootstrap'], probability)
+            self.assertEqual(values['p_value_bootstrap'], 0.001)
+            self.assertEqual(values['min_recurrence'], 15)
+            self.assertEqual(values['dpi_offset'], 0.05)
             self.assertEqual(values['apmi_null_model'], 'pchip')
             self.assertTrue(values['dynamic_dpi'])
             self.assertEqual(values['subsample_spec'], '80%')
@@ -107,9 +109,9 @@ class TestWdlParameters(unittest.TestCase):
         self.assertEqual(values["depth"], 1)
 
     def test_consensus_default_and_explicit_legacy_selection(self):
-        self.assertEqual(validate_current({"bootstrap_num": 20}, 100)["min_recurrence"], 20)
+        self.assertEqual(validate_current({"bootstrap_num": 15}, 100)["min_recurrence"], 15)
         with self.assertRaisesRegex(ValueError, "minimum recurrence exceeds bootstrap_num"):
-            validate_current({"bootstrap_num": 19}, 100)
+            validate_current({"bootstrap_num": 14}, 100)
         values = validate_current({"bootstrap_num": 2, "min_recurrence": 1}, 100)
         self.assertEqual(values["min_recurrence"], 1)
         values = validate_current({"bootstrap_num": 2, "p_value_consensus": 1e-5, "consensus_order": "dpi-first"}, 100)

@@ -106,9 +106,9 @@ int resolveSubsampleSize(const std::string& spec, int populationSize);
 /**
  * Validate and resolve min(maximum, offset + slope*max(0, log2(H/referenceHubs))).
  * H includes constructed empty source rows; it is not the number of edges or
- * active/nonempty hubs. Native offset defaults to zero for existing callers;
- * the current dynamic consensus-first workflow explicitly supplies 0.025 by
- * default. Invalid counts or nonfinite/out-of-range settings throw std::string.
+ * active/nonempty hubs. The native offset defaults to zero. Consensus-first
+ * workflows supply the offset from the selected profile or an explicit override.
+ * Invalid counts or nonfinite/out-of-range settings throw std::string.
  */
 double resolveDynamicDpiEpsilon(std::size_t sourceRows, int referenceHubs,
                                 double slope, double maximum, double offset=0.0);
