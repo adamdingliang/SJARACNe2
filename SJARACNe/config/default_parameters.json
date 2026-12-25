@@ -4,7 +4,7 @@
     "SIG": {"p_value_bootstrap": 0.001, "min_recurrence": 15, "dpi_offset": 0.05}
   },
   "metacell": {
-    "TF":  {"p_value_bootstrap": 0.002, "min_recurrence": 10, "dpi_offset": 0.05},
+    "TF":  {"p_value_bootstrap": 0.005, "min_recurrence": 10, "dpi_offset": 0.05},
     "SIG": {"p_value_bootstrap": 0.01,  "min_recurrence": 10, "dpi_offset": 0.075}
   }
 }

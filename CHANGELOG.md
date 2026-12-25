@@ -6,8 +6,10 @@
   DPI offset of 0.05 and an MI probability of 0.001. DREAM tuning informed the TF
   settings. On BRCA100, LUAD517 and BLCA406, applying them to SIG increased target
   coverage and reduced edge agreement between seed sets.
-- Add `--data-type metacell` for pre-aggregated expression matrices. Bulk remains
-  the default for TF and SIG networks. Explicit settings override either profile.
+- Add `--data-type metacell` for pre-aggregated expression matrices. Both networks
+  require 10 supporting resamples by default. TF uses an MI probability of 0.005
+  and a dynamic DPI offset of 0.05. SIG uses 0.01 and 0.075, respectively.
+  Bulk remains the default. `sjaracne local --help` lists all four combinations.
 
 ## v0.5.0
 
